@@ -228,4 +228,34 @@ mod tests {
         assert!((fast_step - 1.0).abs() < 1.0e-6);
         assert!((slow_step - 0.5).abs() < 1.0e-6);
     }
+
+    /// Regression test for the hysteresis feedback bug (NERO-6):
+    /// at high hysteresis (near 0.985) the magnetic memory must persist,
+    /// i.e. the effective loop gain is `hysteresis` directly, not `hysteresis * (1 - hysteresis)`.
+    /// With `hysteresis = 0.985`, the old buggy `h*(1-h)` form collapsed memory to ~0.0148;
+    /// the fixed form keeps strong memory so a DC input still produces a sustained output.
+    #[test]
+    fn hysteresis_memory_persists_at_high_hysteresis() {
+        let mut th = TransformerHysteresis::new();
+        assert!(th.configure(48_000.0, super::DEFAULT_CROSSOVER_HZ));
+
+        // Drive a DC input with near-maximum hysteresis: memory must build up and sustain.
+        let mut outputs = Vec::with_capacity(2000);
+        for _ in 0..2000 {
+            outputs.push(th.process(0.5, 2.0, 0.985, 1.0));
+        }
+
+        // After transient, output should settle to a non-negligible steady state
+        // (proving the feedback loop retains memory, i.e. gain = h not h*(1-h)).
+        let tail = &outputs[1500..];
+        let abs_mean: f64 = tail.iter().map(|s| s.abs()).sum::<f64>() / tail.len() as f64;
+        assert!(
+            abs_mean > 1.0e-3,
+            "hysteresis memory collapsed at high h (old h*(1-h) bug): mean |out| = {abs_mean}"
+        );
+        // All outputs must remain finite.
+        for s in &outputs {
+            assert!(s.is_finite());
+        }
+    }
 }
