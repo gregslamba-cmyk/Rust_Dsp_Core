@@ -438,13 +438,8 @@ impl<const DELAY: usize> CombFilter<DELAY> {
             self.reset();
             return 0.0;
         }
-        // Read back the buffer at write_idx - delay_samples (not DELAY - write_idx)
-        let read_idx = if self.write_idx >= DELAY {
-            0
-        } else {
-            self.write_idx - self.delay_samples
-        };
-        let read_idx = read_idx.min(DELAY - 1);
+        // Circular buffer index: advance write_idx by delay_samples steps modulo DELAY
+        let read_idx = (self.write_idx + DELAY - self.delay_samples) % DELAY;
         let delayed = self.buffer[read_idx];
         let damped = self.damp_state + self.damping * (delayed - self.damp_state);
         self.damp_state = flush_denormal(damped);

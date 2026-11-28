@@ -76,7 +76,9 @@ impl<T: Float> EnvelopeFollower<T> {
     /// Calcola il coefficiente di decadimento IIR per tempo e sample rate dati:
     /// $\alpha = \exp(-1 / (\tau \cdot f_s))$
     fn coefficient(time_seconds: T, sample_rate: T) -> T {
-        let minimum_time = T::from(1.0e-6).unwrap();
+        // 1e-6 è rappresentabile esattamente come f32/f64; usiamo unwrap_or per evitare panic
+        // nel improbabile caso di overflow di conversione in tipi Float esotici.
+        let minimum_time = T::from(1.0e-6).unwrap_or_else(T::zero);
         let time_seconds = if time_seconds.is_finite() {
             time_seconds.max(minimum_time)
         } else {
@@ -127,7 +129,14 @@ impl<T: Float> LinearSmoother<T> {
             self.step = T::zero();
         } else {
             // Passo di incremento costante per campione: delta = (target - current) / samples
-            self.step = (target - self.current) / T::from(samples).unwrap();
+            // `samples > 0` per il ramo else (samples == 0 gestito sopra), quindi il divisore
+            // e' sempre positivo; usiamo unwrap_or per rispettare il divieto di panic.
+            let samples_f = T::from(samples).unwrap_or_else(T::zero);
+            self.step = if samples_f.is_finite() && samples_f > T::zero() {
+                (target - self.current) / samples_f
+            } else {
+                T::zero()
+            };
         }
     }
 
@@ -270,4 +279,36 @@ mod tests {
         let mut delay = LatencyDelay::<f32, 32>::default();
         assert!(!delay.set_delay_samples(33));
     }
+}
+
+/// Converte un buffer di campioni `f32` in un buffer `f64` pre-allocato.
+/// Non alloca memoria: il buffer `dst` deve avere lunghezza >= `src.len()`.
+#[inline]
+pub fn f32_to_f64_buf(src: &[f32], dst: &mut [f64]) {
+    let n = src.len().min(dst.len());
+    for (i, &s) in src.iter().enumerate().take(n) {
+        dst[i] = s as f64;
+    }
+}
+
+/// Converte un buffer di campioni `f64` in un buffer `f32` pre-allocato.
+/// Non alloca memoria: il buffer `dst` deve avere lunghezza >= `src.len()`.
+#[inline]
+pub fn f64_to_f32_buf(src: &[f64], dst: &mut [f32]) {
+    let n = src.len().min(dst.len());
+    for (i, &s) in src.iter().enumerate().take(n) {
+        dst[i] = s as f32;
+    }
+}
+
+/// Valore finiti sanitizzato: restituisce x se finita, altrimenti 0.0.
+#[inline]
+pub fn finite_f64(x: f64) -> f64 {
+    if x.is_finite() { x } else { 0.0 }
+}
+
+/// Valore finiti sanitizzato per f32.
+#[inline]
+pub fn finite_f32(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0.0 }
 }

@@ -60,7 +60,7 @@ pub struct OptoCell<T: Float> {
     fast_release: bool,
     /// Valore di riduzione in dB registrato al momento dell'inizio della fase di rilascio.
     release_start_db: T,
-    /// Costante di tempo corrente per la seconda fase lenta di rilascio (in secondi).
+    /// Valore di riduzione in dB registrato al momento dell'inizio della fase di rilascio (usato per il calcolo lento).
     slow_release_seconds: T,
 }
 
@@ -140,11 +140,11 @@ impl<T: Float> OptoCell<T> {
 
         // Inseguimento della memoria di programma della cella fotoresistiva CdS:
         // L'esposizione prolungata a forte riduzione (fino a 24 dB) aumenta la memoria lenta
-        let activity_target = (target / T::from(24.0).unwrap()).min(T::one());
+        let activity_target = (target / T::from(24.0).unwrap_or(T::zero())).min(T::one());
         let memory_seconds = if solid_state {
-            T::from(0.5).unwrap()
+            T::from(0.5).unwrap_or_else(T::zero)
         } else {
-            T::from(2.0).unwrap()
+            T::from(2.0).unwrap_or_else(T::zero)
         };
         let memory_coefficient = Self::coefficient(memory_seconds, self.sample_rate);
         self.program_memory =
@@ -164,10 +164,10 @@ impl<T: Float> OptoCell<T> {
                 OPTO_A2A_ATTACK_SECONDS
             };
             let attack_sensitivity = if solid_state { 0.15 } else { 0.25 };
-            let attack_seconds = T::from(attack_base).unwrap()
+            let attack_seconds = T::from(attack_base).unwrap_or_else(T::zero)
                 / (T::one()
-                    + T::from(attack_sensitivity).unwrap()
-                        * (target / T::from(20.0).unwrap()).min(T::one()));
+                    + T::from(attack_sensitivity).unwrap_or_else(T::zero)
+                        * (target / T::from(20.0).unwrap_or_else(T::zero)).min(T::one()));
             let coefficient = Self::coefficient(attack_seconds, self.sample_rate);
             // Integrazione esponenziale dell'attacco
             self.reduction_db = Self::flush_denormal(
@@ -194,12 +194,12 @@ impl<T: Float> OptoCell<T> {
                 };
                 // Calcolo della costante di rilascio lento in funzione della memoria fotoresistiva accumulata
                 self.slow_release_seconds =
-                    T::from(minimum).unwrap() + T::from(range).unwrap() * self.program_memory;
+                    T::from(minimum).unwrap_or_else(T::zero) + T::from(range).unwrap_or_else(T::zero) * self.program_memory;
             }
 
             // Transizione dal rilascio veloce al rilascio lento una volta recuperato il primo 50% di dB
             if self.fast_release
-                && self.reduction_db <= self.release_start_db * T::from(0.5).unwrap()
+                && self.reduction_db <= self.release_start_db * T::from(0.5).unwrap_or_else(T::zero)
             {
                 self.fast_release = false;
                 let (minimum, range) = if solid_state {
@@ -214,7 +214,7 @@ impl<T: Float> OptoCell<T> {
                     )
                 };
                 self.slow_release_seconds =
-                    T::from(minimum).unwrap() + T::from(range).unwrap() * self.program_memory;
+                    T::from(minimum).unwrap_or_else(T::zero) + T::from(range).unwrap_or_else(T::zero) * self.program_memory;
             }
 
             // Selezione della costante temporale: emivita esponenziale per la fase veloce (tau = t_half / ln(2))
@@ -286,7 +286,7 @@ fn target_reduction_db_for_character<T: Float>(
     }
 
     // La soglia si abbassa all'aumentare del controllo Peak Reduction
-    let threshold_db = T::from(-6.0).unwrap() - peak_reduction_db.max(T::zero());
+    let threshold_db = T::from(-6.0).unwrap_or(T::zero()) - peak_reduction_db.max(T::zero());
     let over_threshold = input_level_db - threshold_db;
     let half_knee = T::one(); // Zona di transizione morbida di 2 dB (±1 dB attorno alla soglia)
 
@@ -297,12 +297,12 @@ fn target_reduction_db_for_character<T: Float>(
 
     // Rapporto di compressione dinamico progressivo: aumenta dolcemente man mano che il segnale supera la soglia
     let positive_over = over_threshold.max(T::zero());
-    let ratio_at_high_level = T::one() - (-positive_over / T::from(12.0).unwrap()).exp();
+    let ratio_at_high_level = T::one() - (-positive_over / T::from(12.0).unwrap_or_else(T::zero)).exp();
     let (base_ratio, ratio_range) = match (solid_state, mode) {
-        (false, OptoMode::Compress) => (T::from(2.5).unwrap(), T::from(2.5).unwrap()),
-        (false, OptoMode::Limit) => (T::from(5.0).unwrap(), T::from(5.0).unwrap()),
-        (true, OptoMode::Compress) => (T::from(3.5).unwrap(), T::from(2.5).unwrap()),
-        (true, OptoMode::Limit) => (T::from(6.0).unwrap(), T::from(4.0).unwrap()),
+        (false, OptoMode::Compress) => (T::from(2.5).unwrap_or_else(T::zero), T::from(2.5).unwrap_or_else(T::zero)),
+        (false, OptoMode::Limit) => (T::from(5.0).unwrap_or_else(T::zero), T::from(5.0).unwrap_or_else(T::zero)),
+        (true, OptoMode::Compress) => (T::from(3.5).unwrap_or_else(T::zero), T::from(2.5).unwrap_or_else(T::zero)),
+        (true, OptoMode::Limit) => (T::from(6.0).unwrap_or_else(T::zero), T::from(4.0).unwrap_or_else(T::zero)),
     };
     let ratio = base_ratio + ratio_range * ratio_at_high_level;
     // Pendenza di attenuazione: slope = 1 - 1 / ratio
@@ -310,7 +310,7 @@ fn target_reduction_db_for_character<T: Float>(
 
     // Interpolazione quadratica dolce all'interno del ginocchio (evita discontinuità derivata prima)
     if over_threshold < half_knee {
-        slope * (over_threshold + half_knee) * (over_threshold + half_knee) / T::from(4.0).unwrap()
+        slope * (over_threshold + half_knee) * (over_threshold + half_knee) / T::from(4.0).unwrap_or_else(T::zero)
     } else {
         // Al di sopra del ginocchio: pendenza asintotica standard
         slope * over_threshold
