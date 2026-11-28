@@ -16,6 +16,8 @@
 
 use num_traits::Float;
 
+use crate::core_dsp_modules::nonlinear_stages::flush_denormal;
+
 /// Simulatore del calo di tensione dell'alimentatore (PSU Sag) sotto carico dinamico.
 ///
 /// Modula l'headroom e il guadagno del circuito in base all'inviluppo energetico del segnale audio.
@@ -163,7 +165,25 @@ impl<T: Float> PsuSag<T> {
         } else {
             1.0
         };
-        T::from(final_sag).unwrap_or(T::one())
+        T::from(flush_denormal(final_sag)).unwrap_or(T::one())
+    }
+
+    /// Process one sample (input level) through the PSU sag simulation.
+    ///
+    /// # Arguments
+    /// * `input_level`: input audio level (f64 or generic Float).
+    /// # Returns
+    /// Output sag factor; returns `T::zero()` for NaN/Inf or zero input.
+    #[inline]
+    pub fn process(&mut self, input_level: T) -> T {
+        let in_f = input_level.to_f64().unwrap_or(f64::NAN);
+        if !in_f.is_finite() || in_f == 0.0 {
+            return T::zero();
+        }
+        let g_f = self.gain(input_level).to_f64().unwrap_or(0.0);
+        let g = if g_f.is_finite() { g_f } else { 0.0 };
+        let out = flush_denormal(g);
+        T::from(out).unwrap_or(T::zero())
     }
 
     /// Ripristina lo stato interno dei condensatori dell'alimentatore azzerando l'inviluppo accumulato.
@@ -182,5 +202,35 @@ mod tests {
         let mut default_psu = PsuSag::<f64>::new();
         assert!(default_psu.initialize(48000.0, 0.1, 0.5));
         assert_eq!(default_psu.gain(0.0), 1.0);
+    }
+
+    #[test]
+    fn ripple_frequency_const() {
+        for &sr in &[44100.0, 48000.0, 96000.0] {
+            let mut psu = PsuSag::<f64>::new();
+            assert!(psu.initialize(sr, 0.1, 0.5));
+            psu.set_noise_and_ripple(0.0, true);
+            let before = psu.ripple_phase;
+            let g = psu.gain(1.0);
+            let after = psu.ripple_phase;
+            let delta = after - before;
+            let freq = delta / std::f64::consts::TAU * sr;
+            println!("sr={} freq={}", sr, freq);
+            assert!((freq - 100.0).abs() < 1e-3, "sr={} freq={}", sr, freq);
+        }
+    }
+
+    #[test]
+    fn no_denormals_after_process() {
+        let mut psu = PsuSag::<f64>::new();
+        assert!(psu.initialize(48000.0, 0.1, 0.5));
+        // zero input -> zero output
+        let out0 = psu.process(0.0);
+        assert_eq!(out0, 0.0);
+        // finite non-zero input -> finite output, not subnormal
+        let out1 = psu.process(1.0);
+        assert!(out1.is_finite());
+        assert!(out1 > 0.0);
+        assert!(out1 >= 1e-10); // not subnormal (< 1e-28)
     }
 }
