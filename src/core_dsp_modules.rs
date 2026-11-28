@@ -8,6 +8,7 @@ pub mod delay_lines;
 pub mod fdn_reverb;
 pub mod fft_convolution;
 pub mod filters;
+pub mod weighting_filter;
 pub mod linear_phase_fir;
 pub mod loudness_rider;
 pub mod loudness_metering;
