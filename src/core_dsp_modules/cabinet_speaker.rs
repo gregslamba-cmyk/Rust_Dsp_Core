@@ -12,6 +12,8 @@
 use crate::core_dsp_modules::component_models::{
     create_transformer, TransformerModel, TubeModel, TubeStage,
 };
+use crate::core_dsp_modules::filters::{FilterType, SvfFilter};
+use crate::core_dsp_modules::zdf_filters::ZdfSvf;
 use crate::core_dsp_modules::nonlinear_stages::flush_denormal;
 use crate::core_dsp_modules::psu_sag::PsuSag;
 use crate::core_dsp_modules::transformer_hysteresis::TransformerHysteresis;
@@ -70,130 +72,64 @@ pub fn cone_breakup_soft_clip(x: f64, drive: f64, excursion: f64) -> f64 {
 
 /// Two-pole resonant band-pass (Helmholtz-like box resonance).
 ///
-/// Implemented as an RBJ constant-peak-gain band-pass biquad so the cabinet
-/// resonance is a real 2-pole peak at `freq_hz` with quality factor `q`,
-/// instead of a 1-pole low-pass with a mis-scaled cutoff.
+/// Implemented as a true 2-pole State Variable Filter using Zero-Delay Feedback
+/// (TPT / topology-preserving transform). The state-space is the TPT SVF form:
+/// v3 = input - ic2eq, v1 = a1*ic1eq + a2*v3, v2 = ic2eq + a2*ic1eq + a3*v3,
+/// ic1eq = v1+v1-ic1eq, ic2eq = v2+v2-ic2eq, out = m0*input + m1*v1 + m2*v2.
+/// Coefficients are recomputed only when `freq_hz` or `q` change.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CabinetResonance {
-    b0: f64,
-    b1: f64,
-    b2: f64,
-    a1: f64,
-    a2: f64,
-    x1: f64,
-    x2: f64,
-    y1: f64,
-    y2: f64,
-    active: bool,
+    filter: ZdfSvf,
 }
 
 impl CabinetResonance {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            filter: ZdfSvf::new(),
+        }
     }
 
     pub fn configure(&mut self, sample_rate: f64, freq_hz: f64, q: f64) {
-        self.active = false;
-        if !sample_rate.is_finite()
-            || sample_rate <= 0.0
-            || !freq_hz.is_finite()
-            || freq_hz <= 0.0
-            || !q.is_finite()
-            || q <= 0.0
-        {
-            // Bypass: unity passthrough.
-            self.b0 = 1.0;
-            self.b1 = 0.0;
-            self.b2 = 0.0;
-            self.a1 = 0.0;
-            self.a2 = 0.0;
-            self.reset();
-            return;
-        }
-        let f0 = freq_hz.min(sample_rate * 0.49);
-        let w0 = std::f64::consts::TAU * f0 / sample_rate;
-        let q = q.max(0.1);
-        let alpha = w0.sin() / (2.0 * q);
-        let a0 = 1.0 + alpha;
-        // Constant-peak-gain band-pass (RBJ cookbook).
-        self.b0 = alpha / a0;
-        self.b1 = 0.0;
-        self.b2 = -alpha / a0;
-        self.a1 = -2.0 * w0.cos() / a0;
-        self.a2 = (1.0 - alpha) / a0;
-        self.active = true;
-        self.reset();
+        // BandPass via ZdfSvf TPT: state variables preserved across samples;
+        // fast sweeps are safe because TPT keeps the implicit feedback form.
+        let _ = self.filter.configure(sample_rate, FilterType::BandPass, freq_hz, q, 0.0, 0.0);
     }
 
     #[inline]
     pub fn process(&mut self, input: f64) -> f64 {
-        let x = if input.is_finite() { input } else { 0.0 };
-        if !self.active {
-            return x;
-        }
-        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1
-            - self.a2 * self.y2;
-        self.x2 = self.x1;
-        self.x1 = x;
-        self.y2 = self.y1;
-        self.y1 = flush_denormal(y);
-        self.y1
+        self.filter.process(input)
     }
 
     pub fn reset(&mut self) {
-        self.x1 = 0.0;
-        self.x2 = 0.0;
-        self.y1 = 0.0;
-        self.y2 = 0.0;
+        self.filter.reset();
     }
 }
 
 /// Low-frequency head-bump shelf (LF boost/cut near 90 Hz).
 ///
-/// Implemented as a proper low-shelf: `y = x + (g - 1) * lowpass(x)`, so it
-/// boosts/cuts the lows while leaving the highs untouched (previously it
-/// incorrectly boosted the high band).
+/// Implemented as a proper low-shelf State Variable Filter (`SvfFilter<f64>`):
+/// `y = x + (g - 1) * lowpass(x)`, boosting/cutting the lows while leaving highs untouched.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HeadBumpShelf {
-    state: f64,
-    alpha: f64,
-    gain: f64,
-    sample_rate: f64,
+    filter: SvfFilter<f64>,
 }
 
 impl HeadBumpShelf {
     pub fn new() -> Self {
-        Self::default()
+        Self { filter: SvfFilter::default() }
     }
 
     pub fn configure(&mut self, sample_rate: f64, cutoff_hz: f64, gain_db: f64) {
-        let sr = sample_rate.max(1.0);
-        self.sample_rate = sr;
-        if !cutoff_hz.is_finite() || cutoff_hz <= 0.0 || !gain_db.is_finite() {
-            self.alpha = 0.0;
-            self.gain = 1.0;
-            return;
-        }
-        let c = (std::f64::consts::PI * cutoff_hz / sr).tan();
-        self.alpha = c / (1.0 + c);
-        self.gain = 10.0_f64.powf(gain_db / 20.0).clamp(0.1, 10.0);
-        self.reset();
+        let _ = self.filter.configure(sample_rate, FilterType::LowShelf, cutoff_hz, 0.707, gain_db);
     }
 
     #[inline]
     pub fn process(&mut self, input: f64) -> f64 {
-        let x = if input.is_finite() { input } else { 0.0 };
-        if self.alpha <= 0.0 || (self.gain - 1.0).abs() < 1.0e-12 {
-            return x;
-        }
-        self.state += self.alpha * (x - self.state);
-        self.state = flush_denormal(self.state);
-        // Low-shelf: boost/cut lows, leave highs untouched.
-        flush_denormal(x + (self.gain - 1.0) * self.state)
+        self.filter.process(input)
     }
 
     pub fn reset(&mut self) {
-        self.state = 0.0;
+        self.filter.reset();
     }
 }
 
