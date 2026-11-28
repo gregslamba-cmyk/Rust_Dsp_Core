@@ -37,7 +37,7 @@ impl FdnReverb {
         Self {
             delay_lines,
             feedback_gain: 0.8,
-            damping_coeff: 0.0,
+            damping_coeff: 1.0,
             sample_rate,
             damping_states,
             mix_buffer,

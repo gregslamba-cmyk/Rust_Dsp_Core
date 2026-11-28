@@ -240,6 +240,51 @@ impl AudioEdgeBuffer {
 }
 
 // ============================================================================
+// Compensation delay line for PDC
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct CompensationDelayLine {
+    buffer: Vec<Vec<f64>>,
+    delay: usize,
+    write_idx: usize,
+}
+
+impl CompensationDelayLine {
+    pub fn new(num_channels: usize, delay_samples: usize, max_block_size: usize) -> Self {
+        let ch = num_channels.min(MAX_AUDIO_CHANNELS).max(1);
+        let d = delay_samples;
+        let len = d + 1;
+        let buffers = (0..ch).map(|_| vec![0.0; len]).collect();
+        let _ = max_block_size;
+        Self { buffer: buffers, delay: d, write_idx: 0 }
+    }
+    #[inline]
+    pub fn delay_samples(&self) -> usize { self.delay }
+    #[inline]
+    pub fn reset(&mut self) { let len = self.buffer.first().map(|b| b.len()).unwrap_or(2); for b in &mut self.buffer { b.fill(0.0); } self.write_idx = 0; }
+    #[inline]
+    pub fn process_block(&mut self, ch: usize, data: &mut [f64]) {
+        if self.delay == 0 { return; }
+        let len = self.buffer.get(ch).map(|b| b.len()).unwrap_or(2);
+        if len == 0 { return; }
+        for x in data.iter_mut() {
+            let read_idx = if self.delay >= len - 1 { (self.write_idx + len - self.delay) % len } else { self.write_idx };
+            let out = self.buffer[ch][read_idx];
+            self.buffer[ch][self.write_idx] = *x;
+            *x = out;
+            self.write_idx = (self.write_idx + 1) % len;
+        }
+    }
+}
+
+impl Default for CompensationDelayLine {
+    fn default() -> Self {
+        Self { buffer: vec![vec![0.0; 2]; MAX_AUDIO_CHANNELS], delay: 0, write_idx: 0 }
+    }
+}
+
+// ============================================================================
 // Compilation types
 // ============================================================================
 
@@ -321,8 +366,53 @@ impl AudioGraphBuilder {
         for (edge_id, e) in self.edges.iter().enumerate() { if e.from != e.to { out_edges[e.from].push(edge_id); in_edges[e.to].push(edge_id); } }
         for (_, node) in &mut self.nodes { node.initialize(sr, bs); }
         let edge_buffers: Vec<AudioEdgeBuffer> = (0..self.edges.len()).map(|_| AudioEdgeBuffer::new(ch, bs)).collect();
+        // --- Plugin Delay Compensation (PDC): critical-path latency per node ---
+        let mut path_latency = vec![0usize; n];
+        for &idx in &order {
+            let node = &self.nodes[idx].1;
+            let mut max_in = 0usize;
+            for e in &self.edges {
+                if e.to == idx && e.from != e.to {
+                    max_in = max_in.max(path_latency[e.from]);
+                }
+            }
+            path_latency[idx] = max_in + node.latency_samples();
+        }
+        // Per-edge compensation delay: align each incoming edge to the longest incoming branch.
+        let edge_delays: Vec<usize> = (0..self.edges.len()).map(|eidx| {
+            let e = &self.edges[eidx];
+            if e.from == e.to { 0 } else {
+                let mut align = 0usize;
+                for cand in &self.edges {
+                    if cand.to == e.to && cand.from != cand.to {
+                        align = align.max(path_latency[cand.from]);
+                    }
+                }
+                align.saturating_sub(path_latency[e.from])
+            }
+        }).collect();
+        let edge_delay_lines: Vec<CompensationDelayLine> = (0..self.edges.len())
+            .map(|eidx| CompensationDelayLine::new(1, edge_delays[eidx], bs))
+            .collect();
+        // Terminal nodes = nodes with no outgoing edges (sinks of the graph).
+        let mut is_terminal = vec![true; n];
+        for e in &self.edges {
+            if e.from != e.to { is_terminal[e.from] = false; }
+        }
+        let terminal_nodes: Vec<usize> = (0..n).filter(|&i| is_terminal[i]).collect();
         let mut graph_latency = 0usize;
-        for (i, (_, node)) in self.nodes.iter().enumerate() { if out_edges[i].is_empty() { graph_latency = graph_latency.max(node.latency_samples()); } }
+        for &tid in &terminal_nodes {
+            graph_latency = graph_latency.max(path_latency[tid]);
+        }
+        let terminal_delays: Vec<usize> = terminal_nodes
+            .iter()
+            .map(|&tid| graph_latency.saturating_sub(path_latency[tid]))
+            .collect();
+        let terminal_accum: AudioEdgeBuffer = AudioEdgeBuffer::new(ch, bs);
+        let terminal_delay_lines: Vec<CompensationDelayLine> = terminal_delays
+            .iter()
+            .map(|&d| CompensationDelayLine::new(ch, d, bs))
+            .collect();
         let compiled_nodes: Vec<CompiledNode> = (0..n).map(|i| CompiledNode { name: self.nodes[i].1.node_name(), offload_eligible: self.nodes[i].1.offload_eligible(), in_edges: std::mem::take(&mut in_edges[i]), out_edges: std::mem::take(&mut out_edges[i]) }).collect();
         let steps: Vec<ExecutionStep> = order.clone().into_iter().enumerate().map(|(i, idx)| ExecutionStep { node_idx: i, in_edges: compiled_nodes[idx].in_edges.clone(), out_edges: compiled_nodes[idx].out_edges.clone() }).collect();
         let mut nodes_by_id: Vec<Option<(String, Box<dyn DspGraphNode>)>> = self.nodes.into_iter().map(Some).collect();
@@ -330,13 +420,7 @@ impl AudioGraphBuilder {
         for &idx in &order { if let Some(slot) = nodes_by_id.get_mut(idx) { if let Some((_, node)) = slot.take() { ordered_nodes.push(node); } } }
         let max_in = compiled_nodes.iter().map(|c| c.in_edges.len()).max().unwrap_or(0);
         let in_staging: Vec<AudioEdgeBuffer> = (0..max_in).map(|_| AudioEdgeBuffer::new(ch, bs)).collect();
-        let mut consumed = vec![false; n];
-        for e in &self.edges { if e.from != e.to { consumed[e.to] = true; } }
-        let terminal_nodes: Vec<usize> = order.iter().enumerate()
-            .filter(|&(_, &orig)| !consumed[orig])
-            .map(|(topo_pos, _)| topo_pos)
-            .collect();
-        Ok(CompiledAudioGraph { nodes: ordered_nodes, compiled_nodes, steps, edge_spec: self.edges, edge_buffers, in_staging, sample_rate: sr, max_block_size: bs, num_channels: ch, graph_latency_samples: graph_latency, panic_guard: PanicProtection::default(), terminal_nodes })
+        Ok(CompiledAudioGraph { nodes: ordered_nodes, compiled_nodes, steps, edge_spec: self.edges, edge_buffers, edge_delay_lines, edge_delays, in_staging, terminal_nodes, terminal_delays, terminal_accum, terminal_delay_lines, sample_rate: sr, max_block_size: bs, num_channels: ch, graph_latency_samples: graph_latency, panic_guard: PanicProtection::default() })
     }
 }
 
@@ -351,13 +435,18 @@ pub struct CompiledAudioGraph {
     steps: Vec<ExecutionStep>,
     edge_spec: Vec<EdgeSpec>,
     edge_buffers: Vec<AudioEdgeBuffer>,
+    edge_delay_lines: Vec<CompensationDelayLine>,
+    edge_delays: Vec<usize>,
     in_staging: Vec<AudioEdgeBuffer>,
+    terminal_nodes: Vec<usize>,
+    terminal_delays: Vec<usize>,
+    terminal_accum: AudioEdgeBuffer,
+    terminal_delay_lines: Vec<CompensationDelayLine>,
     sample_rate: f64,
     max_block_size: usize,
     num_channels: usize,
     graph_latency_samples: usize,
     panic_guard: PanicProtection,
-    terminal_nodes: Vec<usize>,
 }
 
 impl CompiledAudioGraph {
@@ -376,10 +465,15 @@ impl CompiledAudioGraph {
                 }
             }
         }
-        for step in &self.steps {
+        let mut terminal_slot = 0usize;
+        let mut has_terminal = false;
+        self.terminal_accum.clear(num_samples);
+        for step_idx in 0..self.steps.len() {
+            let in_edges: &[usize] = &self.steps[step_idx].in_edges;
+            let out_edges: &[usize] = &self.steps[step_idx].out_edges;
             // Copy inputs from edge_buffers into isolated staging buffers to avoid
             // cross-field borrow conflicts between self.edge_buffers and self.nodes.
-            for (slot, &eidx) in step.in_edges.iter().enumerate() {
+            for (slot, &eidx) in in_edges.iter().enumerate() {
                 if let Some(buf) = self.edge_buffers.get(eidx) {
                     if let Some(ch0) = self.in_staging.get_mut(slot).and_then(|s| s.channel_mut(0)) {
                         let n = num_samples.min(ch0.len());
@@ -391,7 +485,7 @@ impl CompiledAudioGraph {
             let empty: &[f64] = &[];
             let mut in_slices: [&[f64]; MAX_AUDIO_CHANNELS] = [empty; MAX_AUDIO_CHANNELS];
             let mut n_in = 0usize;
-            for slot in 0..step.in_edges.len() {
+            for slot in 0..in_edges.len() {
                 if let Some(ch0) = self.in_staging.get(slot).and_then(|s| s.channel(0)) {
                     if n_in < MAX_AUDIO_CHANNELS {
                         in_slices[n_in] = ch0;
@@ -401,15 +495,50 @@ impl CompiledAudioGraph {
             }
             // Process node: terminal nodes write to final outputs, intermediate nodes
             // write to their first out-edge buffer to propagate the signal downstream.
-            let node = &mut self.nodes[step.node_idx];
-            if step.out_edges.is_empty() {
+            let node = &mut self.nodes[step_idx];
+            if out_edges.is_empty() {
                 node.process_node(&in_slices[..n_in], outputs, self.num_channels, num_samples);
-            } else if let Some(&eidx) = step.out_edges.first() {
+                // Apply PDC terminal compensation delay in place on outputs
+                for ch in 0..self.num_channels {
+                    if let Some(line) = self.terminal_delay_lines.get_mut(terminal_slot) {
+                        if let Some(out_ch) = outputs.get_mut(ch) {
+                            let n = num_samples.min(out_ch.len());
+                            line.process_block(ch, &mut out_ch[..n]);
+                        }
+                    }
+                }
+                // Accumulate into terminal_accum
+                for ch in 0..self.num_channels {
+                    if let Some(dst) = self.terminal_accum.channel_mut(ch) {
+                        if let Some(src) = outputs.get(ch) {
+                            let n = num_samples.min(dst.len()).min(src.len());
+                            for i in 0..n { dst[i] += src[i]; }
+                        }
+                    }
+                }
+                has_terminal = true;
+                terminal_slot += 1;
+            } else if let Some(&eidx) = out_edges.first() {
                 if let Some(buf) = self.edge_buffers.get_mut(eidx) {
                     if let Some(ch0) = buf.channel_mut(0) {
                         let n = num_samples.min(ch0.len());
                         let mut temp_out: [&mut [f64]; 1] = [ch0];
                         node.process_node(&in_slices[..n_in], &mut temp_out, 1, n);
+                        // Apply PDC edge compensation delay in place
+                        if let Some(line) = self.edge_delay_lines.get_mut(eidx) {
+                            line.process_block(0, temp_out[0]);
+                        }
+                    }
+                }
+            }
+        }
+        if has_terminal {
+            // Copy accumulated terminal output (with PDC delays applied) to outputs
+            for ch in 0..self.num_channels {
+                if let Some(dst) = outputs.get_mut(ch) {
+                    if let Some(src) = self.terminal_accum.channel(ch) {
+                        let n = num_samples.min(dst.len()).min(src.len());
+                        dst[..n].copy_from_slice(&src[..n]);
                     }
                 }
             }
