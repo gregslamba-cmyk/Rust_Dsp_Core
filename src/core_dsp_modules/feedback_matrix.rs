@@ -123,15 +123,27 @@ pub struct LfoState {
     pub mode: LfoWaveform,
     pub bpm_sync: bool,
     pub bpm: Option<f64>,
+    rng_state: u64,
+    held: f64,
 }
 
 impl Default for LfoState {
     fn default() -> Self {
-        Self { phase: 0.0, rate_hz: 120.0, mode: LfoWaveform::Sine, bpm_sync: false, bpm: None }
+        Self { phase: 0.0, rate_hz: 120.0, mode: LfoWaveform::Sine, bpm_sync: false, bpm: None, rng_state: 0x9E3779B97F4A7C15, held: 0.0 }
     }
 }
 
 impl LfoState {
+    #[inline]
+    fn next_random(&mut self) -> f64 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        ((x >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+    }
+
     /// Advance phase by one sample and return current LFO value in range [-1, 1].
     #[inline]
     fn next(&mut self, sample_rate: f64) -> f64 {
@@ -139,17 +151,18 @@ impl LfoState {
             if let Some(bpm) = self.bpm { bpm / 60.0 } else { self.rate_hz }
         } else { self.rate_hz };
         self.phase += rate / sample_rate;
-        if self.phase >= 1.0 { self.phase -= 1.0; }
+        let wrapped = if self.phase >= 1.0 { self.phase -= 1.0; true } else { false };
         let p = self.phase * std::f64::consts::TAU;
         match self.mode {
             LfoWaveform::Sine => p.sin(),
             LfoWaveform::Tri => 2.0 * (p / std::f64::consts::PI).abs() - 1.0,
             LfoWaveform::Saw => 2.0 * (p / std::f64::consts::TAU - 0.5),
             LfoWaveform::Square => if p.sin() >= 0.0 { 1.0 } else { -1.0 },
-            LfoWaveform::SAndH => { /* simple sample&hold: return -1 or 1 randomly per cycle */
-                if p.sin() >= 0.0 { 1.0 } else { -1.0 } // placeholder
+            LfoWaveform::SAndH => {
+                if wrapped { self.held = self.next_random(); }
+                self.held
             }
-            LfoWaveform::Random => { /* white noise placeholder */ 0.0 },
+            LfoWaveform::Random => self.next_random(),
         }
     }
 }
@@ -224,19 +237,28 @@ pub struct MultiResonatorBank {
     common_eq: ResonatorEqBands,
     lfo: LfoState,
     sample_rate: f64,
+    common_hpf: SvfFilter<f64>,
+    common_bell: SvfFilter<f64>,
+    common_lpf: SvfFilter<f64>,
 }
 
 impl MultiResonatorBank {
     pub fn new() -> Self {
-        Self {
+        let sr = 48000.0;
+        let mut bank = Self {
             banks: [None, None, None, None, None, None, None, None, None, None],
             feedback_volume: 0.0,
             gate_threshold: 0.0,
             gate_hysteresis: 0.0,
             common_eq: ResonatorEqBands::default(),
             lfo: LfoState::default(),
-            sample_rate: 48000.0,
-        }
+            sample_rate: sr,
+            common_hpf: SvfFilter::default(),
+            common_bell: SvfFilter::default(),
+            common_lpf: SvfFilter::default(),
+        };
+        bank.configure_common_eq();
+        bank
     }
 
     pub fn set_sample_rate(&mut self, sr: f64) {
@@ -245,6 +267,15 @@ impl MultiResonatorBank {
             band.delay_line.set_sample_rate(sr);
             band.configure_filters(sr);
         }
+        self.configure_common_eq();
+    }
+
+    fn configure_common_eq(&mut self) {
+        let eq = self.common_eq;
+        let sr = self.sample_rate;
+        self.common_hpf.configure(sr, FilterType::HighPass, eq.hpf_cutoff_hz, 0.707, 0.0);
+        self.common_bell.configure(sr, FilterType::Bell, eq.mid_bell_hz, 1.0, eq.mid_bell_gain_db);
+        self.common_lpf.configure(sr, FilterType::LowPass, eq.lpf_cutoff_hz, 0.707, 0.0);
     }
 
     pub fn add_band(&mut self, idx: usize, note: ResonantNote, cents_shift: i16, pan: f64, saturation: Saturation, eq: ResonatorEqBands) -> Result<(), String> {
@@ -266,7 +297,12 @@ impl MultiResonatorBank {
         self.gate_hysteresis = hysteresis.clamp(0.0, 1.0);
     }
 
-    pub fn set_common_eq(&mut self, eq: ResonatorEqBands) { self.common_eq = eq; }
+    pub fn set_common_eq(&mut self, eq: ResonatorEqBands) {
+        self.common_eq = eq;
+        if self.sample_rate > 0.0 {
+            self.configure_common_eq();
+        }
+    }
 
     pub fn set_lfo(&mut self, mode: LfoWaveform, bpm: Option<f64>) {
         self.lfo.mode = mode;
@@ -309,7 +345,9 @@ impl MultiResonatorBank {
                         } else { 0.0 };
                         let clean_in = if in_sample.is_finite() { in_sample } else { 0.0 };
 
-                        // Apply band EQ chain
+                        // Apply band EQ chain (LPF cutoff modulated by LFO)
+                        let mod_lpf = (band.eq.lpf_cutoff_hz * (1.0 + 0.15 * lfo_val)).clamp(20.0, sr * 0.45);
+                        band.lpf.configure(sr, FilterType::LowPass, mod_lpf, 0.707, 0.0);
                         let x = band.hpf.process(clean_in);
                         let x = band.mid_bell.process(x);
                         let x = band.lpf.process(x);
@@ -327,7 +365,8 @@ impl MultiResonatorBank {
 
                         // Feedback: read delayed feedback signal
                         let fb_delayed = band.delay_line.read_sample(band.delay_sec);
-                        let fb_signal = fb_delayed * fb;
+                        let fb_mod = fb * (1.0 + 0.25 * lfo_val).clamp(0.0, 1.0);
+                        let fb_signal = fb_delayed * fb_mod;
                         // Soft limiter via ADAA1 on feedback path
                         let fb_limited = process_adaa1(fb_signal, 0.0, 2.0, NonlinearMode::SoftClip);
 
@@ -363,6 +402,10 @@ impl MultiResonatorBank {
                         band.delay_line.process_sample(y_dc, band.delay_sec);
                 }
                 // Add accumulated to output channel
+                // Apply common EQ to the accumulated signal
+                let acc = self.common_hpf.process(acc);
+                let acc = self.common_bell.process(acc);
+                let acc = self.common_lpf.process(acc);
                 if let Some(out_s) = out_ch.get_mut(n) {
                     *out_s += acc;
                 }
