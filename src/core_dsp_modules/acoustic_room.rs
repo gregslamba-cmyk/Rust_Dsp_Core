@@ -294,6 +294,18 @@ impl AcousticRoom {
         self.dry_gain = if gain.is_finite() { gain.clamp(0.0, 2.0) } else { 1.0 };
     }
 
+    /// Returns the mono sum of early reflections (image sources) for the given input.
+    #[inline]
+    pub fn early_reflections(&mut self, input: f64) -> f64 {
+        let x = if input.is_finite() { input } else { 0.0 };
+        let mut early = 0.0;
+        for i in 0..self.image_count {
+            let gain = self.images_l[i].gain;
+            early += gain * self.early_delay_lines[i].process_sample(x, self.images_l[i].delay);
+        }
+        flush_denormal(early)
+    }
+
     /// Process mono input -> stereo output (early + late).
     #[inline]
     pub fn process_mono(&mut self, input: f64) -> (f64, f64) {
