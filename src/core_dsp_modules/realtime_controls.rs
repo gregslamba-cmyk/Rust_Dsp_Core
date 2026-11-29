@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
+#![allow(clippy::items_after_test_module)]
 //! # Real-Time Parameter Smoothing, Envelopes & Bypass Crossfade
+//!...
 //!
 //! Questo modulo implementa le primitive fondamentali per il controllo real-time senza click:
 //! - **`EnvelopeFollower`:** Rilevatore d'inviluppo a due costanti di tempo (Attack/Release) con risposta esponenziale.

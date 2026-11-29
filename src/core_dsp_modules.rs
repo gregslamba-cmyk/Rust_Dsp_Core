@@ -6,6 +6,7 @@ pub mod analog_variance;
 pub mod component_models;
 pub mod delay_lines;
 pub mod fdn_reverb;
+pub mod feedback_matrix;
 pub mod fft_convolution;
 pub mod filters;
 pub mod weighting_filter;

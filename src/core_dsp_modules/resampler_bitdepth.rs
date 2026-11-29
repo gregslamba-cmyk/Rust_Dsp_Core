@@ -373,7 +373,7 @@ mod tests {
     fn halfband_structure_uses_only_even_phase_taps() {
         // Solo 16 tap su 31 sono attivi (i 15 dispari sono nulli per costruzione half-band).
         assert_eq!(HALFBAND_EVEN_TAPS, 16);
-        assert!(HALFBAND_EVEN_TAPS < HALFBAND_TAPS);
+        const { assert!(HALFBAND_EVEN_TAPS < HALFBAND_TAPS); }
     }
 
     #[test]
