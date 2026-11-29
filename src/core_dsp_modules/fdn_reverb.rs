@@ -69,6 +69,7 @@ impl FdnReverb {
         for dl in &mut self.delay_lines {
             dl.set_sample_rate(sample_rate);
         }
+        self.lfo.sample_rate = sample_rate;
         // Recompute damping coeff from stored damping frequency
         let dfreq = if self.damping_freq > 0.0 { self.damping_freq } else { 5000.0 };
         self.damping_coeff = 1.0 - (-2.0 * std::f64::consts::PI * dfreq / self.sample_rate).exp();
