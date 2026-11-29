@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Feedback Delay Network (FDN) reverb engine.
 //! Implements orthogonal feedback matrix (Hadamard) for stable, dense reverb tail.
 //! Designed for real-time: zero allocations in audio thread, pre-allocated delay lines.
@@ -10,6 +11,7 @@ use crate::core_dsp_modules::nonlinear_stages::flush_denormal;
 pub struct FdnReverb {
     delay_lines: Vec<DelayLine>,
     feedback_gain: f64,
+    damping_freq: f64,
     damping_coeff: f64,
     sample_rate: f64,
     /// Internal state for damping filters (one-pole lowpass per delay line)
@@ -34,16 +36,19 @@ impl FdnReverb {
         }
         let damping_states = vec![0.0; num_channels];
         let mix_buffer = vec![0.0; num_channels];
-        Self {
+        let mut reverb = Self {
             delay_lines,
             feedback_gain: 0.8,
+            damping_freq: 5000.0,
             damping_coeff: 1.0,
             sample_rate,
             damping_states,
             mix_buffer,
             velvet_diffuser: VelvetNoiseDiffuser::new(),
-            lfo: AsymmetricLfo::new(),
-        }
+            lfo: AsymmetricLfo::new(sample_rate),
+        };
+        reverb.set_sample_rate(sample_rate);
+        reverb
     }
 
     /// Sets feedback gain (0.0 to <1.0). Higher values yield longer reverb tail.
@@ -53,6 +58,7 @@ impl FdnReverb {
 
     /// Sets damping frequency (Hz) for high-frequency decay control.
     pub fn set_damping_freq(&mut self, freq_hz: f64) {
+        self.damping_freq = freq_hz;
         // One-pole lowpass coefficient: a = exp(-2*pi*freq/sr)
         let coeff = (-2.0 * std::f64::consts::PI * freq_hz / self.sample_rate).exp();
         self.damping_coeff = 1.0 - coeff; // input weight for lowpass
@@ -63,10 +69,9 @@ impl FdnReverb {
         for dl in &mut self.delay_lines {
             dl.set_sample_rate(sample_rate);
         }
-        // Recompute damping coeff if freq set
-        if self.damping_coeff != 0.0 {
-            // freq not stored, user should call set_damping_freq again
-        }
+        // Recompute damping coeff from stored damping frequency
+        let dfreq = if self.damping_freq > 0.0 { self.damping_freq } else { 5000.0 };
+        self.damping_coeff = 1.0 - (-2.0 * std::f64::consts::PI * dfreq / self.sample_rate).exp();
     }
 
     /// Processes a single input sample (mono in, stereo out).
@@ -74,13 +79,13 @@ impl FdnReverb {
     #[inline]
     pub fn process_sample(&mut self, input: f64) -> (f64, f64) {
         let clean_in = if input.is_finite() { input } else { 0.0 };
-        // Apply velvet-noise input diffusion (all-pass cascade).
-        let mut diffuse = 0.0;
-            for i in 0..8 {
-                diffuse += self.velvet_diffuser.process_stage(i, clean_in);
-            }
-            diffuse *= 0.125; // preserve overall level
-        let clean_in = if diffuse.is_finite() { diffuse } else { clean_in };
+        // Velvet-noise input diffusion: true all-pass CASCADE (stage output feeds
+        // the next stage). Summing the taps would break the all-pass property.
+        let mut cascade_out = clean_in;
+        for i in 0..8 {
+            cascade_out = self.velvet_diffuser.process_stage(i, cascade_out);
+        }
+        let clean_in = if cascade_out.is_finite() { cascade_out } else { clean_in };
         // Advance asymmetric LFO (per-sample).
         self.lfo.advance(1);
         let lfo_mod = (self.lfo.phase * std::f64::consts::TAU).sin() * 0.001;
@@ -124,7 +129,13 @@ impl FdnReverb {
 
         // Hadamard normalization: 1/sqrt(N) for energy preservation (orthogonality).
         // H_N is orthonormal only when scaled by 1/sqrt(N); for N = 16 the factor is 1/4 (0.25).
+        // CRITICAL: the scaling must be applied to the mix buffer used as FEEDBACK,
+        // otherwise each pass through H_N multiplies energy by N and the network
+        // diverges (with feedback_gain = 0.8 and N = 8 the loop gain would be 2.26).
         let hadamard_norm = 1.0 / (mix_n as f64).sqrt();
+        for v in self.mix_buffer[..mix_n].iter_mut() {
+            *v *= hadamard_norm;
+        }
 
         // 3. Stereo output: sum even/odd channels for L/R
         let mut left = 0.0;
@@ -136,9 +147,6 @@ impl FdnReverb {
                 right += self.mix_buffer[i];
             }
         }
-
-        left *= hadamard_norm;
-        right *= hadamard_norm;
 
         // Sanitize
         if !left.is_finite() {
@@ -172,6 +180,11 @@ impl FdnReverb {
         }
         self.damping_states.fill(0.0);
         self.mix_buffer.fill(0.0);
+        // The diffuser and LFO hold state that would otherwise leak into the tail:
+        // without this, `0.0 in -> 0.0 out` is violated right after a reset.
+        self.velvet_diffuser.reset();
+        self.lfo.phase = 0.0;
+        self.lfo.phase2 = 0.0;
     }
 }
 
@@ -184,23 +197,22 @@ impl FdnReverb {
 struct VelvetNoiseDiffuser {
     coeffs: [f64; 8],
     states: [f64; 8],
-    enabled: bool,
 }
 
 impl VelvetNoiseDiffuser {
     fn new() -> Self {
-        Self { coeffs: [0.6, 0.62, 0.61, 0.63, 0.60, 0.62, 0.61, 0.63], states: [0.0; 8], enabled: false }
+        Self { coeffs: [0.6, 0.62, 0.61, 0.63, 0.60, 0.62, 0.61, 0.63], states: [0.0; 8] }
     }
 
     fn reset(&mut self) { self.states = [0.0; 8]; }
 
-    /// First-order all-pass step with a given coefficient.
+    /// First-order all-pass step: H(z) = (g + z^-1) / (1 + g*z^-1).
+    /// y = g*v + s ; s' = v - g*y  ->  |H(e^jw)| = 1 for |g| < 1.
     fn process_stage(&mut self, i: usize, v: f64) -> f64 {
         let g = self.coeffs[i % 8];
-        let state = self.states[i % 8];
-        let new_state = v + g * state;
-        let y = -g * new_state + state;
-        self.states[i % 8] = new_state;
+        let s = self.states[i % 8];
+        let y = g * v + s;
+        self.states[i % 8] = flush_denormal(v - g * y);
         y
     }
 }
@@ -211,13 +223,16 @@ struct AsymmetricLfo {
     phase2: f64,
     rate1: f64,
     rate2: f64,
+    sample_rate: f64,
 }
 
 impl AsymmetricLfo {
-    fn new() -> Self { Self { phase: 0.0, phase2: 0.0, rate1: 0.7, rate2: 0.43 } }
+    fn new(sample_rate: f64) -> Self {
+        Self { phase: 0.0, phase2: 0.0, rate1: 0.7, rate2: 0.43, sample_rate }
+    }
 
     fn advance(&mut self, block_size: usize) {
-        let dt = block_size as f64 * 0.001 / 48.0;
+        let dt = if self.sample_rate > 0.0 { block_size as f64 / self.sample_rate } else { 0.0 };
         self.phase = (self.phase + dt * std::f64::consts::TAU * self.rate1).fract();
         self.phase2 = (self.phase2 + dt * std::f64::consts::TAU * self.rate2).fract();
     }

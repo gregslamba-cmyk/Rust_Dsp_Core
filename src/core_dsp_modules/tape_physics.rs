@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! # Tape Physics: Magnetization, Pre/De-Emphasis, Head Bump & Wow/Flutter
 //!
 //! Physically-inspired tape emulation engine for `greg_tape`.
