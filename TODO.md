@@ -54,4 +54,5 @@ Copyright (c) 2026 Alberto Gregorio Ferraris. All rights reserved.
 
 ---
 
-> **Nota**: questi task vanno inseriti nella `ROADMAP.md` sotto **Milestone 3 — Integrazione Suite** e monitorati nel `STATE.md`.
+> **Nota**: questi task vanno inseriti nella `ROADMAP.md` sotto **Milestone 3 — Integrazione Suite** e monitorati nel `STATE.md`.- [ ] **Modulo `multiband_crossover.rs` (Motore Crossover Dinamico Analog & Digital/Linear-Phase):** Supporta sia topologie analogiche (6/12/18/24 dB/oct + saturazione per banda) sia digitali da mastering (LR fino a 96 dB/oct + Linear-Phase FIR a somma piatta), con modulazione dinamica dei tagli e compensazione PDC per banda.
+- [ ] **Modulo `acoustic_room_modeler.rs` (`AmbientDesignerEngine` in `core-dsp`):** Modellazione acustica fisica 3D (`f64`, `#![forbid(unsafe_code)]`) di stanze, chiese e boschi con geometria, colonne/ostacoli, assorbimento atmosferico e materiali per ottava; sintetizza la IR fisica `f64` al cambio geometria e la riproduce zero-alloc nel thread audio tramite `ir_reverb` / `fdn_reverb`.
