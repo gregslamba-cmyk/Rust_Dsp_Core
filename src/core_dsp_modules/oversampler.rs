@@ -235,10 +235,25 @@ impl Oversampler {
         // Store prototype.
         h_proto[..n_taps].copy_from_slice(&h[..n_taps]);
 
-        // Polyphase decomposition: phase p gets h[p], h[p+factor], h[p+2*factor], ...
+        // Polyphase decomposition: phase p gets h[p*phase_taps], h[p*phase_taps+1], ...
         for p in 0..factor {
             for k in 0..phase_taps {
-                up_coeffs[p * phase_taps + k] = h[p + k * factor];
+                up_coeffs[p * phase_taps + k] = h[p * phase_taps + k];
+            }
+        }
+
+        // Normalise each polyphase branch to unity DC gain so that the
+        // upsampled signal retains the original DC level.
+        for p in 0..factor {
+            let mut branch_sum = 0.0;
+            for k in 0..phase_taps {
+                branch_sum += up_coeffs[p * phase_taps + k];
+            }
+            if branch_sum.abs() > 1e-12 {
+                let scale = 1.0 / branch_sum;
+                for k in 0..phase_taps {
+                    up_coeffs[p * phase_taps + k] *= scale;
+                }
             }
         }
     }
