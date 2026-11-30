@@ -8,6 +8,15 @@
 //! - **`Biquad` (Forma Diretta II Trasposta):** Filtro biquad IIR a 2 poli e 2 zeri ottimizzato
 //!   secondo le formule RBJ Audio EQ Cookbook per il pre-filtraggio sidechain a basso consumo di CPU.
 
+/// Finestra Hann standard per granular synthesis e overlap-add.
+pub fn hann_window(len: usize) -> Vec<f64> {
+    if len == 0 { return vec![]; }
+    let denom = if len > 1 { len - 1 } else { 1 } as f64;
+    (0..len)
+        .map(|i| 0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / denom).cos()))
+        .collect()
+}
+
 #[inline]
 fn flush_denormal<T: Float>(x: T) -> T {
     if !x.is_finite() || x.abs() < T::from(1.0e-28).unwrap_or(T::zero()) {

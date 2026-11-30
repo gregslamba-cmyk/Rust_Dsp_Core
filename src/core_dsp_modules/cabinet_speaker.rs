@@ -502,7 +502,7 @@ mod tests {
         assert!(out.is_finite());
 
         // Custom hybrid: CK12 capsule + 300B tube (TubeModel::El34) + Marinair transformer (MarinairT1444)
-        let circuit = MicPreampCircuit::custom(TubeModel::El34, Some(TransformerModel::MarinairT1444));
+        let circuit = MicPreampCircuit::custom(TubeModel::El34, Some(TransformerModel::GregDiscreteTfmMuHigh));
         assert!(circuit.is_custom());
         let mut cab2 = CabinetSpeaker::new().with_custom_circuit(circuit);
         cab2.initialize(48000.0);

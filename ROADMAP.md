@@ -22,3 +22,4 @@
 - [ ] Collegare `core-dsp` a tutti i plugin Analog‑Vibe.
 - [ ] Preparare API per Digital‑Vibe (bitcrusher, delay, harmonizer).
 - [ ] Preparare API per Mastering‑Vibe (speaker‑sim, loudness).
+- [ ] Implementare demistoria con U-Net (separazione vocali, battere, bassa, ecc.) e worker ONNX via ort/candle.

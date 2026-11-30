@@ -1,0 +1,46 @@
+# DOIT — Greg Audio core-dsp
+# Priorità: documentazione → ONNX multi-formato → completamento moduli
+
+## 1. DOCUMENTAZIONE (bloccante per merge)
+[ ] Aggiungere `//!` a livello di crate in `src/lib.rs` (descrizione, licenza, re-export principali)
+[ ] Aggiungere `//!` a livello di modulo in `src/core_dsp_modules.rs`
+[ ] Correggere doctest `vocoder.rs` (rimuovere o allineare a stub reale)
+[ ] Correggere doctest `bitcrusher.rs` (`let mut bc`, dipendenza `rand` documentata)
+[ ] `onnx_inference.rs`: riscrivere `//!` come **placeholder/stub** finché non c'è l'implementazione reale (no promesse vuote)
+[ ] Completare `///` su tutti gli item pubblici in `midi_processor.rs`, `stem_splitter.rs`, `arrangement_advisor.rs` + mini-esempio
+[ ] Uniformare lingua commenti: italiano per commenti interni, inglese per API pubbliche
+[ ] Eseguire `cargo doc --no-deps --lib` e `cargo clippy --all-targets` → zero warning doc
+
+## 2. ONNX INFERENCE — INTERPRETE MULTI-FORMATO (v1 operativa)
+[ ] Parser protobuf ONNX (già abbozzato in `onnx_inference.rs`)
+[ ] **Nuovo**: Supporto formati multipli
+    - [ ] `.onnx` (protobuf standard) — principale
+    - [ ] `.onnx.json` / `.onnx.pb` (variazioni estensione)
+    - [ ] `.onnx.gz` / `.onnx.zst` (compressi gzip/zstd) — decompress al load
+    - [ ] `.bin` / `.model` (pesi separati + architettura JSON side-car) — opzionale
+    - [ ] Directory bundle `model/` con `model.onnx` + `metadata.json` + `weights.bin`
+[ ] Shape inference statica al load (no shape dinamiche v1)
+[ ] Piano topologico + arena pre-allocata (zero alloc in `process_block`)
+[ ] Operatori v1: MatMul, Gemm, Add/Sub/Mul/Div (broadcast N-d), Relu, LeakyRelu, Sigmoid, Tanh, Softmax, LayerNorm, Conv 1D/2D (strides/pads/dilations/groups), Reshape, Transpose, Flatten, Squeeze, Unsqueeze, Concat, Constant, Identity, Cast, Clip, ReduceMean, Pad (costante)
+[ ] **Esplicito**: NO LSTM/GRU/ConvTranspose/Attention/STFT/matmul rank>2 → errore al load
+[ ] Modalità stub mantenuta: se nessun piano caricato → pass-through sanificato (NaN/Inf→0.0)
+[ ] API pubblica:
+    - `Model::load(path: &Path) -> Result<Self>` (auto-detect formato)
+    - `Model::load_from_bytes(bytes: &[u8], format_hint: Option<&str>) -> Result<Self>`
+    - `Model::process_block(input: &[f64], output: &mut [f64])` (zero alloc)
+    - `Model::process(x: f64) -> f64` (scalar convenience)
+    - `Model::input_shape() -> &[usize]`, `output_shape() -> &[usize]`
+    - `Model::metadata() -> &ModelMetadata` (nome, versione, produttore, input/output names)
+[ ] `ModelConfig` esteso: `input_names`, `output_names`, `execution_provider_hint`
+[ ] Feature flag `onnx` in Cargo.toml (default off), nessuna dipendenza pesante obbligatoria
+
+## 3. COMPLETAMENTO MODULI CORE
+[ ] `ambisonics_bank.rs`: chiudere `process()`, vettori unitari energy-preserving, rimuovere import `hann_window` inutilizzato
+[ ] Creare `midi_processor.rs` (oscillatore seno, MIDI note → audio, zero alloc)
+[ ] Creare `stem_splitter.rs` (euristico envelope/band-threshold, 4 stem)
+[ ] Creare `arrangement_advisor.rs` (densità spettrale → suggerimenti EQ/pan/dyn)
+[ ] Bitcrusher: decidere `rand` vs LCG interno per dither TPDF
+
+## 4. QUALITÀ / CI
+[ ] Delega a `Rust Code Reviewer`: `cargo check`, `clippy`, analisi alloc-safety
+[ ] Studio Secretary: aggiornare `STATE.md`, `ROADMAP.md`, `TODO.md`

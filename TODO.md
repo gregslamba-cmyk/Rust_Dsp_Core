@@ -32,3 +32,26 @@ Copyright (c) 2026 Alberto Gregorio Ferraris. All rights reserved.
 
 - [ ] **Estensione `midi_processor.rs` (Smart Auto-Chord, Voice Leading & Strumming Engine):** Generazione accordi (triadi, estensioni 7/9/11/13, sus, drop voicings) agganciata a `music_theory.rs` (scale europee/etniche), voice leading automatico al rivolto più vicino, strumming delay e humanize velocity (riutilizzabile in plugin MIDI, synth `Creative-Vibe` e `AI-Native DAW`).
 - [ ] **Modulo `arrangement_advisor.rs` (Telemetria Musicale & AI/LLM Arrangement/Mix Bridge):** Estrattore deterministico zero-alloc (`ArrangementSnapshot`: tonalità, progressione accordi, densità ritmica, mascheramento spettrale tra tracce, dinamica LUFS) + canale asincrono (mai nel thread audio) verso LLM locale/remoto per consigli pratici su arrangiamento, armonia e bilanciamento mix.
+---
+
+## Nuovi task prioritari (da integrare in ROADMAP Milestone 3)
+
+- [ ] **Implementare `bitcrusher.rs`** – oversampling + quantizzatore TPDF/noise‑shaping per bit‑crushing e sample‑rate reduction.
+- [ ] **Implementare `vocoder.rs`** – phase‑vocoder con pitch tracking e auto‑phase aligner.
+- [ ] **Implementare `de_esser.rs`** – de‑esser spettrale basato su filtro ibrido + detector RMS/Peak.
+- [ ] **Implementare `granular_synth.rs`** – banca granuli con jitter, windowing, overlap‑add zero‑alloc.
+- [ ] **Implementare `ambisonics_bank.rs`** – encode/decode ambisonic 1° ordine (B‑format) per spatializzazione.
+- [ ] **Implementare `u_net_demix.rs`** – worker ONNX (ort/candle) per U‑Net stem separation (4/6 stem) offline; interfaccia thread‑safe `NeuralDemixWorker`.
+- [ ] **Completare re‑export dei 49 moduli in `lib.rs`** + wavetable band‑limited, YIN/pYIN pitch tracker, `AutoPhaseAligner`.
+- [ ] **Ottimizzazione SIMD (`f64x4`)** ed offload GPU opzionale (`wgpu` / Vulkan Compute).
+- [ ] **Estendere `feedback_matrix.rs` (`MultiResonatorBank`)** fino a 10 bande zero‑alloc con pitch per nota, shift ±100 cent, tempo‑sync, stereo pan, 3 saturazioni (Clean/Warm Triode/Iron‑Tape), EQ 3 bande per banda + CommonEQ, LFO singolo sync BPM/Hz.
+- [ ] **Modulo `resynth_engine.rs`** – motore algoritmico additivo/modale + worker neurale ONNX (DDSP/timbre‑transfer) offline.
+- [ ] **Modulo `stem_splitter.rs`** – HPSS real‑time + NMF offline + `NeuralDemixWorker` per HTDemucs/MDX‑Net.
+- [ ] **Estensione `music_theory.rs`** – catalogo scale europee/etniche/microtonali, parser `.scl`, temperamenti storici, A4 calibrabile.
+- [ ] **Estensione `tempo_sync.rs`** – ritmi euclidei, poliritmi/polimetri complessi, swing/MPC groove quantizer, humanize deterministico.
+- [ ] **Estensione `midi_processor.rs`** – smart auto‑chord, voice leading, strumming engine agganciato a `music_theory.rs`.
+- [ ] **Modulo `arrangement_advisor.rs`** – telemetria musicale zero‑alloc + canale async verso LLM per consigli arrangiamento/mix.
+
+---
+
+> **Nota**: questi task vanno inseriti nella `ROADMAP.md` sotto **Milestone 3 — Integrazione Suite** e monitorati nel `STATE.md`.

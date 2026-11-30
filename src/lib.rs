@@ -43,6 +43,16 @@ pub use core_dsp_modules::transient_splitter;
 pub use core_dsp_modules::console_mixer;
 pub use core_dsp_modules::transport_timeline;
 pub use core_dsp_modules::disk_streamer;
+pub use core_dsp_modules::bitcrusher;
+pub use core_dsp_modules::vocoder;
+pub use core_dsp_modules::de_esser;
+pub use core_dsp_modules::granular_synth;
+pub use core_dsp_modules::ambisonics_bank;
+pub use core_dsp_modules::u_net_demix;
+pub use core_dsp_modules::resynth_engine;
+pub use core_dsp_modules::stem_splitter;
+pub use core_dsp_modules::arrangement_advisor;
+pub use core_dsp_modules::onnx_inference;
 
 /// Re-export of all core-dsp modules for convenient `use core_dsp::*;`
 #[allow(unused_imports)]

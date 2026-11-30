@@ -12,4 +12,5 @@ num-traits = "0.2"
 realfft = "3.5"
 rustfft = "6.4"
 rubato = "5.1"
+rand = "0.8"
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", default-features = false, features = ["assert_process_allocs", "vst3"] }

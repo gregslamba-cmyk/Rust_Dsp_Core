@@ -31,6 +31,7 @@ Elenco dei moduli implementati in `src/core_dsp_modules/` con funzioni principal
 | `mpc_sampler_engine.rs` | Motore campionatore stile MPC | `MpcSampler` | `samples`, `pads`, `slice_mode` |
 | `music_theory.rs` | Scale, accordi, quantizzazione pitch | `Scale`, `Chord`, `Quantizer` | `root`, `scale_type`, `chord_type` |
 | `neural_capture.rs` | Capture neurale di hardware (placeholder) | `NeuralCapture` | `model`, `latency` |
+| `onnx_inference.rs` | Interprete ONNX minimale pure‑Rust, zero‑alloc in `process` | `Model`, `Graph`, `Node`, `Tensor`, `OpType`, `ModelConfig` | `input_shape`, `output_shape`, `model` |
 | `pitch_shifter.rs` | Pitch shifter granulare / phase‑vocoder | `PitchShifter` | `semitones`, `formant_preserve` |
 | `spectral_analyzer.rs` | Analizzatore spettrale FFT | `SpectralAnalyzer` | `fft_size`, `overlap`, `window` |
 | `spectral_restoration.rs` | De‑noise, de‑reverb spettrale | `SpectralRestoration` | `threshold`, `reduction` |
@@ -42,3 +43,24 @@ Elenco dei moduli implementati in `src/core_dsp_modules/` con funzioni principal
 | `transport_timeline.rs` | Timeline trasporto per host DAW | `TransportTimeline` | `position`, `loop`, `markers` |
 | `disk_streamer.rs` | Streaming da disco per campioni lunghi | `DiskStreamer` | `buffer_size`, `preload` |
 | `synth_engine/` | Sottomoduli synth (oscillatori, filtri, envelope) | vedi cartella | – |
+## Moduli mancanti da implementare
+
+| File | Funzione principale | Strutture / Funzioni esportate | Parametri chiave |
+|------|---------------------|------------------------------|------------------|
+| `bitcrusher.rs` | Anti‑aliasing Oversampling + Quantizer TPDF/noise‑shaping | `BitCrusher`, `QuantizeTPDF` | `factor`, `bit_depth`, `oversample_factor` |
+| `vocoder.rs` | Phase vocoder / Vocal processing | `Vocoder`, `PitchTracker`, `AutoPhaseAligner` | `sample_rate`, `formant`, `pitch_range` |
+| `de_esser.rs` | De‑essering spettrale | `DeEsser`, `SibilanceCutoff` | `cutoff_hz`, `threshold_db` |
+| `granular_synth.rs` | Granular synthesis (grains, jitter) | `GranularBank`, `JitterRate` | `rate`, `window_size`, `overlap` |
+| `ambisonics_bank.rs` | Encoding/decoding ambisonic 1° ordine | `AmbisonicEncode`, `AmbisonicDecode` | `radius`, `format` |
+| `u_net_demix.rs` | Neural U‑Net demixing (offline ONNX) | `UnetDemix`, `InputStems`, `OutputStems` | `input_channels`, `batch_size` |
+| `onnx_inference.rs` | Interprete ONNX minimale pure‑Rust, zero‑alloc in `process` | `Model`, `Graph`, `Node`, `Tensor`, `OpType`, `ModelConfig` | `input_shape`, `output_shape`, `model` |
+
+---
+
+### Roadmap aggiornata (Milestone 3)
+
+- **Implementare demistoria con U‑Net (separazione vocali, battere, bassa, ecc.) e worker ONNX via ort/candle.**
+
+---
+
+*Il core è pronto per costruire qualsiasi plugin audio.*

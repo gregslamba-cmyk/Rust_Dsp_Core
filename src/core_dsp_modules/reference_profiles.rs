@@ -25,7 +25,10 @@ pub const VCA_THD_AT_0_VU: [f64; 5] = [0.4, 2.0, 6.5, 14.0, 28.0];
 pub const VARI_MU_THD_AT_0_VU: [f64; 5] = [0.6, 3.0, 10.0, 20.0, 35.0];
 
 /// Target THD for a Greg‑style Pultec EQ at 0 VU input.
-pub const GREG_PULTEC_STYLE_THD_AT_0_VU: [f64; 5] = [0.1, 0.3, 0.8, 1.5, 3.0];
+pub const _STYLE__THD_AT_0_VU: [f64; 5] = [0.1, 0.3, 0.8, 1.5, 3.0];
+
+/// Public alias — THD target at 0 VU for a Greg-program style EQ profile.
+pub const GREG_PROGRAM_STYLE_THD_AT_0_VU: [f64; 5] = [0.1, 0.3, 0.8, 1.5, 3.0];
 
 /// Target THD for a surgical parametric EQ at 0 VU input.
 pub const SURGICAL_EQ_THD_AT_0_VU: [f64; 5] = [0.05, 0.15, 0.3, 0.6, 1.2];
@@ -62,7 +65,11 @@ pub const VCA_ATTACK_RELEASE: AttackReleaseTimes = AttackReleaseTimes::new(0.5, 
 pub const VARI_MU_ATTACK_RELEASE: AttackReleaseTimes = AttackReleaseTimes::new(10.0, 60.0);
 
 /// Frequency response tolerance (dB) for a Greg‑style Pultec EQ.
-pub const GREG_PULTEC_STYLE_FREQ_RESPONSE_TOLERANCE_DB: f64 = 0.35;
+pub const _STYLE__FREQ_RESPONSE_TOLERANCE_DB: f64 = 0.35;
+
+/// Public alias — frequency response tolerance for a Greg-program style EQ profile.
+pub const GREG_PROGRAM_STYLE_FREQ_RESPONSE_TOLERANCE_DB: f64 = 0.35;
+
 /// Frequency response tolerance (dB) for a surgical EQ.
 pub const SURGICAL_EQ_FREQ_RESPONSE_TOLERANCE_DB: f64 = 0.35;
 /// Adjacent-channel crosstalk (dB) for a non-linear console channel.
@@ -221,7 +228,7 @@ mod tests {
 
     #[test]
     fn test_greg_pultec_style_thd_finite() {
-        for &v in &GREG_PULTEC_STYLE_THD_AT_0_VU {
+        for &v in &_STYLE__THD_AT_0_VU {
             assert!(v.is_finite());
         }
     }
@@ -251,7 +258,7 @@ mod tests {
 
     #[test]
     fn test_tolerances_positive() {
-        assert!(GREG_PULTEC_STYLE_FREQ_RESPONSE_TOLERANCE_DB > 0.0);
+        assert!(_STYLE__FREQ_RESPONSE_TOLERANCE_DB > 0.0);
         assert!(SURGICAL_EQ_FREQ_RESPONSE_TOLERANCE_DB > 0.0);
         assert!(NL_CONSOLE_ADJACENT_CROSSTALK_DB < 0.0);
     }
