@@ -2,6 +2,10 @@
 
 use std::f64::consts::PI;
 
+use crate::core_dsp_modules::console_output_color::{
+    ColorMode, ConsoleOutputColor, ConsoleOutputColorParams,
+};
+
 /// Maximum number of channels supported by the summing bus.
 pub const MAX_SUMMER_CHANNELS: usize = 128;
 
@@ -27,6 +31,9 @@ pub struct AdjacentCrosstalkMatrix {
     coupling_alpha: f64,
     previous: Vec<f64>,
     num_channels: usize,
+    // NUOVO: stadio colorazione per canale post-crosstalk (una istanza per canale)
+    output_colors: Vec<ConsoleOutputColor>,
+    output_color_params: ConsoleOutputColorParams,
 }
 
 impl AdjacentCrosstalkMatrix {
@@ -40,12 +47,15 @@ impl AdjacentCrosstalkMatrix {
         let atten = db_to_atten(crosstalk_db);
         // coupling_alpha scales the previous-state feedback, modulated by atten.
         let coupling_alpha = alpha * atten;
+        let colors: Vec<ConsoleOutputColor> = vec![ConsoleOutputColor::default(); 2];
         Self {
             crosstalk_db,
             sample_rate: sr,
             coupling_alpha,
             previous: vec![0.0; MAX_SUMMER_CHANNELS],
             num_channels: 2,
+            output_colors: colors,
+            output_color_params: ConsoleOutputColorParams::default(),
         }
     }
 
@@ -61,10 +71,17 @@ impl AdjacentCrosstalkMatrix {
         let omega = 2.0 * PI * 20.0 / self.sample_rate.max(1.0);
         let alpha = 1.0 - (-omega).exp();
         self.coupling_alpha = alpha * db_to_atten(self.crosstalk_db);
+        // NUOVO: aggiorna sample rate per ogni canale di colorazione
+        for color in self.output_colors.iter_mut() {
+            color.configure(self.sample_rate);
+        }
     }
 
     pub fn reset(&mut self) {
         for s in self.previous.iter_mut() { *s = 0.0; }
+        for color in self.output_colors.iter_mut() {
+            color.reset();
+        }
     }
 
     /// Sets number of channels dynamically (configurable up to MAX_SUMMER_CHANNELS).
@@ -75,6 +92,13 @@ impl AdjacentCrosstalkMatrix {
             self.previous = vec![0.0; n];
         }
         self.num_channels = n;
+        // NUOVO: allinea il numero di coloratori al numero di canali
+        if self.output_colors.len() != n {
+            self.output_colors = vec![ConsoleOutputColor::default(); n];
+            for color in self.output_colors.iter_mut() {
+                color.configure(self.sample_rate);
+            }
+        }
     }
 
     /// Returns the currently configured number of channels.
@@ -130,18 +154,24 @@ pub struct VirtualEarthSummer {
     psu_sag_amount: f64,
     supply_voltage: f64,
     saturation_state: f64,
+    // NUOVO: stadio colorazione post-somma
+    output_color: ConsoleOutputColor,
+    output_color_params: ConsoleOutputColorParams,
 }
 
 impl VirtualEarthSummer {
     pub fn new(max_channels: usize, sample_rate: f64) -> Self {
         let n = max_channels.min(MAX_SUMMER_CHANNELS).max(1);
+        let sr = if sample_rate > 0.0 { sample_rate } else { 48_000.0 };
         Self {
             max_channels: n,
-            sample_rate: if sample_rate > 0.0 { sample_rate } else { 48_000.0 },
+            sample_rate: sr,
             bus_drive: 0.0,
             psu_sag_amount: 0.0,
             supply_voltage: 1.0,
             saturation_state: 0.0,
+            output_color: ConsoleOutputColor::default(),
+            output_color_params: ConsoleOutputColorParams::default(),
         }
     }
 
@@ -153,14 +183,39 @@ impl VirtualEarthSummer {
         self.psu_sag_amount = sag_amount.clamp(0.0, 1.0);
     }
 
+    /// Sets bus output coloration parameters.
+    pub fn set_output_color_params(&mut self, params: ConsoleOutputColorParams) {
+        self.output_color_params = params;
+        self.output_color.set_params(params);
+    }
+
+    /// Returns current bus output coloration parameters.
+    pub fn output_color_params(&self) -> ConsoleOutputColorParams {
+        self.output_color_params
+    }
+
+    /// Sets bus output coloration mode (Linear/Transformer/Tube/Tape).
+    pub fn set_output_color_mode(&mut self, mode: ColorMode) {
+        self.output_color_params.mode = mode;
+        self.output_color.set_params(self.output_color_params);
+    }
+
+    /// Sets drive in dB for bus output coloration.
+    pub fn set_output_color_drive_db(&mut self, drive_db: f64) {
+        self.output_color_params.drive_db = drive_db.clamp(-24.0, 24.0);
+        self.output_color.set_params(self.output_color_params);
+    }
+
     pub fn initialize(&mut self, sample_rate: f64) {
         self.sample_rate = if sample_rate > 0.0 { sample_rate } else { 48_000.0 };
         self.max_channels = self.max_channels.min(MAX_SUMMER_CHANNELS).max(1);
+        self.output_color.configure(self.sample_rate);
     }
 
     pub fn reset(&mut self) {
         self.supply_voltage = 1.0;
         self.saturation_state = 0.0;
+        self.output_color.reset();
     }
 
     pub fn process_sum(
@@ -210,6 +265,13 @@ impl VirtualEarthSummer {
             out_left[n] = if out_l.is_finite() { out_l } else { 0.0 };
             out_right[n] = if out_r.is_finite() { out_r } else { 0.0 };
         }
+
+        // NUOVO: Applica ConsoleOutputColor post-somma (zero-alloc, statoful, f64).
+        self.output_color.process_stereo_split(
+            out_left,
+            out_right,
+            len,
+        );
     }
 }
 

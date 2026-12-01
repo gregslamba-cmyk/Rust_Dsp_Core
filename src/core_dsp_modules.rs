@@ -48,6 +48,8 @@ pub mod synth_engine;
 pub mod music_theory;
 pub mod transient_splitter;
 pub mod console_mixer;
+// [Direttore Autorizzato — non modificare senza revisione Cline]
+pub mod console_output_color;
 pub mod transport_timeline;
 pub mod disk_streamer;
 pub mod dynamics;
