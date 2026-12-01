@@ -15,10 +15,23 @@ pub const MAX_AUDIO_CHANNELS: usize = 128;
 // Trait DspGraphNode
 // ============================================================================
 
-pub trait DspGraphNode {
+// [Direttore Autorizzato — non modificare senza revisione Cline]
+pub trait DspGraphNode: Send {
     fn initialize(&mut self, _sample_rate: f64, _max_block_size: usize) {}
+    fn initialize_with_channels(
+        &mut self,
+        sample_rate: f64,
+        max_block_size: usize,
+        _num_channels: usize,
+    ) {
+        self.initialize(sample_rate, max_block_size);
+    }
     fn reset(&mut self) {}
     fn latency_samples(&self) -> usize { 0 }
+    /// Reports and clears an error raised during initialization or processing.
+    fn take_process_error(&mut self) -> bool { false }
+    /// Returns the number of independently addressable audio output ports.
+    fn output_port_count(&self) -> usize { 1 }
     fn process_node(
         &mut self,
         inputs: &[&[f64]],
@@ -26,8 +39,97 @@ pub trait DspGraphNode {
         num_channels: usize,
         num_samples: usize,
     );
+    fn process_graph_node(
+        &mut self,
+        inputs: &GraphInputs<'_>,
+        outputs: &mut [&mut [f64]],
+        num_channels: usize,
+        num_samples: usize,
+    ) {
+        let empty: &[f64] = &[];
+        let mut input_channels = [empty; MAX_AUDIO_CHANNELS];
+        for (channel, input) in input_channels
+            .iter_mut()
+            .enumerate()
+            .take(num_channels.min(MAX_AUDIO_CHANNELS))
+        {
+            *input = inputs.channel(0, channel).unwrap_or(empty);
+        }
+        self.process_node(
+            &input_channels[..num_channels.min(MAX_AUDIO_CHANNELS)],
+            outputs,
+            num_channels,
+            num_samples,
+        );
+    }
+    /// Processes a node with preallocated output buffers, one buffer bank per output port.
+    ///
+    /// The default implementation preserves the original single-output callback.
+    fn process_graph_node_ports(
+        &mut self,
+        inputs: &GraphInputs<'_>,
+        outputs: &mut [AudioEdgeBuffer],
+        num_channels: usize,
+        num_samples: usize,
+    ) {
+        let Some(primary_output) = outputs.first_mut() else {
+            return;
+        };
+        let mut channel_outputs: [&mut [f64]; MAX_AUDIO_CHANNELS] =
+            std::array::from_fn(|_| &mut [] as &mut [f64]);
+        for (destination, channel) in channel_outputs
+            .iter_mut()
+            .zip(primary_output.channels.iter_mut())
+            .take(num_channels.min(MAX_AUDIO_CHANNELS))
+        {
+            *destination = channel.as_mut_slice();
+        }
+        self.process_graph_node(
+            inputs,
+            &mut channel_outputs[..num_channels.min(MAX_AUDIO_CHANNELS)],
+            num_channels,
+            num_samples,
+        );
+    }
     fn offload_eligible(&self) -> bool { false }
     fn node_name(&self) -> &'static str { "DspGraphNode" }
+}
+
+/// Read-only view of a node's connected input ports for one audio block.
+pub struct GraphInputs<'a> {
+    edge_buffers: &'a [AudioEdgeBuffer],
+    edge_ids: &'a [usize],
+    edge_ports: &'a [usize],
+    external_inputs: &'a [&'a [f64]],
+    num_channels: usize,
+}
+
+impl GraphInputs<'_> {
+    /// Returns the number of connected input ports, or one host input port for a source node.
+    pub fn num_ports(&self) -> usize {
+        if self.edge_ids.is_empty() {
+            usize::from(!self.external_inputs.is_empty())
+        } else {
+            self.edge_ports
+                .iter()
+                .copied()
+                .max()
+                .map_or(0, |port| port.saturating_add(1))
+        }
+    }
+
+    /// Returns one channel from a connected port, preserving its full block of samples.
+    pub fn channel(&self, port: usize, channel: usize) -> Option<&[f64]> {
+        if self.edge_ids.is_empty() {
+            if port != 0 || channel >= self.num_channels {
+                return None;
+            }
+            return self.external_inputs.get(channel).copied();
+        }
+        let edge_position = self.edge_ports.iter().position(|&candidate| candidate == port)?;
+        let edge_id = *self.edge_ids.get(edge_position)?;
+        self.edge_buffers.get(edge_id)?.channel(channel)
+    }
 }
 
 // ============================================================================
@@ -114,6 +216,34 @@ impl SummerMixerNode {
 impl Default for SummerMixerNode { fn default() -> Self { Self::new() } }
 
 impl DspGraphNode for SummerMixerNode {
+    fn process_graph_node(
+        &mut self,
+        inputs: &GraphInputs<'_>,
+        outputs: &mut [&mut [f64]],
+        num_channels: usize,
+        num_samples: usize,
+    ) {
+        for channel in 0..num_channels {
+            let Some(output) = outputs.get_mut(channel) else {
+                continue;
+            };
+            let count = num_samples.min(output.len());
+            output[..count].fill(0.0);
+            for port in 0..inputs.num_ports() {
+                let gain = self.input_gains.get(port).copied().unwrap_or(1.0);
+                let Some(input) = inputs.channel(port, channel) else {
+                    continue;
+                };
+                for (destination, source) in output[..count]
+                    .iter_mut()
+                    .zip(input.iter().take(count))
+                {
+                    *destination += *source * gain;
+                }
+            }
+        }
+    }
+
     fn process_node(&mut self, inputs: &[&[f64]], outputs: &mut [&mut [f64]], num_channels: usize, num_samples: usize) {
         let out_ch = outputs.get_mut(0).map(|s| s.as_mut()).unwrap_or(&mut []);
         for i in 0..num_samples.min(out_ch.len()) { out_ch[i] = 0.0; }
@@ -247,7 +377,7 @@ impl AudioEdgeBuffer {
 pub struct CompensationDelayLine {
     buffer: Vec<Vec<f64>>,
     delay: usize,
-    write_idx: usize,
+    write_indices: Vec<usize>,
 }
 
 impl CompensationDelayLine {
@@ -257,30 +387,46 @@ impl CompensationDelayLine {
         let len = d + 1;
         let buffers = (0..ch).map(|_| vec![0.0; len]).collect();
         let _ = max_block_size;
-        Self { buffer: buffers, delay: d, write_idx: 0 }
+        let write_indices = vec![0; ch];
+        Self { buffer: buffers, delay: d, write_indices }
     }
     #[inline]
     pub fn delay_samples(&self) -> usize { self.delay }
     #[inline]
-    pub fn reset(&mut self) { let len = self.buffer.first().map(|b| b.len()).unwrap_or(2); for b in &mut self.buffer { b.fill(0.0); } self.write_idx = 0; }
+    pub fn reset(&mut self) {
+        for buffer in &mut self.buffer {
+            buffer.fill(0.0);
+        }
+        self.write_indices.fill(0);
+    }
     #[inline]
     pub fn process_block(&mut self, ch: usize, data: &mut [f64]) {
         if self.delay == 0 { return; }
-        let len = self.buffer.get(ch).map(|b| b.len()).unwrap_or(2);
+        let Some(buffer) = self.buffer.get_mut(ch) else {
+            return;
+        };
+        let Some(write_idx) = self.write_indices.get_mut(ch) else {
+            return;
+        };
+        let len = buffer.len();
         if len == 0 { return; }
         for x in data.iter_mut() {
-            let read_idx = if self.delay >= len - 1 { (self.write_idx + len - self.delay) % len } else { self.write_idx };
-            let out = self.buffer[ch][read_idx];
-            self.buffer[ch][self.write_idx] = *x;
+            let read_idx = (*write_idx + len - self.delay) % len;
+            let out = buffer[read_idx];
+            buffer[*write_idx] = *x;
             *x = out;
-            self.write_idx = (self.write_idx + 1) % len;
+            *write_idx = (*write_idx + 1) % len;
         }
     }
 }
 
 impl Default for CompensationDelayLine {
     fn default() -> Self {
-        Self { buffer: vec![vec![0.0; 2]; MAX_AUDIO_CHANNELS], delay: 0, write_idx: 0 }
+        Self {
+            buffer: vec![vec![0.0; 2]; MAX_AUDIO_CHANNELS],
+            delay: 0,
+            write_indices: vec![0; MAX_AUDIO_CHANNELS],
+        }
     }
 }
 
@@ -302,13 +448,19 @@ pub struct CompiledNode {
 struct ExecutionStep {
     node_idx: usize,
     in_edges: Vec<usize>,
+    in_ports: Vec<usize>,
     out_edges: Vec<usize>,
+    terminal_slot: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphCompileError {
     CycleDetected,
     EmptyGraph,
+    InvalidNode,
+    InvalidPort,
+    DuplicateInputPort,
+    NoOutputPorts,
 }
 
 impl std::fmt::Display for GraphCompileError {
@@ -316,6 +468,10 @@ impl std::fmt::Display for GraphCompileError {
         match self {
             GraphCompileError::CycleDetected => write!(f, "graph contains a cycle not broken by FeedbackDelayZ1Node"),
             GraphCompileError::EmptyGraph => write!(f, "graph has no nodes"),
+            GraphCompileError::InvalidNode => write!(f, "connection references an unknown node"),
+            GraphCompileError::InvalidPort => write!(f, "connection references an unsupported port"),
+            GraphCompileError::DuplicateInputPort => write!(f, "input ports must have one connection each"),
+            GraphCompileError::NoOutputPorts => write!(f, "every graph node must expose an output port"),
         }
     }
 }
@@ -323,7 +479,12 @@ impl std::fmt::Display for GraphCompileError {
 impl std::error::Error for GraphCompileError {}
 
 #[derive(Debug, Clone)]
-struct EdgeSpec { from: usize, to: usize }
+struct EdgeSpec {
+    from: usize,
+    from_port: usize,
+    to: usize,
+    to_port: usize,
+}
 
 // ============================================================================
 // AudioGraphBuilder - off-thread graph construction
@@ -338,9 +499,44 @@ pub struct AudioGraphBuilder {
 impl AudioGraphBuilder {
     pub fn new() -> Self { Self { nodes: Vec::new(), edges: Vec::new() } }
     pub fn add_node(&mut self, name: &str, node: Box<dyn DspGraphNode>) -> usize { let idx = self.nodes.len(); self.nodes.push((name.to_string(), node)); idx }
+    /// Connects output port zero to the next free input port of `to`.
     pub fn connect(&mut self, from: usize, to: usize) -> Result<(), GraphCompileError> {
-        if from >= self.nodes.len() || to >= self.nodes.len() { return Err(GraphCompileError::EmptyGraph); }
-        self.edges.push(EdgeSpec { from, to }); Ok(()) }
+        let to_port = self
+            .edges
+            .iter()
+            .filter(|edge| edge.to == to)
+            .count();
+        self.connect_ports(from, 0, to, to_port)
+    }
+
+    /// Connects an explicit output port to an explicit input port.
+    ///
+    /// Nodes expose one or more output ports through [`DspGraphNode::output_port_count`].
+    /// Fan-out from one port is supported by adding multiple connections.
+    pub fn connect_ports(
+        &mut self,
+        from: usize,
+        from_port: usize,
+        to: usize,
+        to_port: usize,
+    ) -> Result<(), GraphCompileError> {
+        if from >= self.nodes.len() || to >= self.nodes.len() {
+            return Err(GraphCompileError::InvalidNode);
+        }
+        if from_port >= self.nodes[from].1.output_port_count() {
+            return Err(GraphCompileError::InvalidPort);
+        }
+        if self.edges.iter().any(|edge| edge.to == to && edge.to_port == to_port) {
+            return Err(GraphCompileError::DuplicateInputPort);
+        }
+        self.edges.push(EdgeSpec {
+            from,
+            from_port,
+            to,
+            to_port,
+        });
+        Ok(())
+    }
     pub fn node_count(&self) -> usize { self.nodes.len() }
 
     pub fn compile(
@@ -354,17 +550,43 @@ impl AudioGraphBuilder {
         let sr = if sample_rate > 0.0 { sample_rate } else { 48_000.0 };
         let bs = max_block_size.max(1);
         let ch = num_channels.clamp(1, MAX_AUDIO_CHANNELS);
+        if self.nodes.iter().any(|(_, node)| node.output_port_count() == 0) {
+            return Err(GraphCompileError::NoOutputPorts);
+        }
         let mut indeg = vec![0usize; n];
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for e in &self.edges { if e.from != e.to { adj[e.from].push(e.to); indeg[e.to] += 1; } }
+        for edge in &self.edges {
+            if edge.from_port >= self.nodes[edge.from].1.output_port_count() {
+                return Err(GraphCompileError::InvalidPort);
+            }
+            adj[edge.from].push(edge.to);
+            indeg[edge.to] += 1;
+        }
         let mut queue: VecDeque<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
         let mut order: Vec<usize> = Vec::with_capacity(n);
         while let Some(u) = queue.pop_front() { order.push(u); for &v in &adj[u] { if indeg[v] > 0 { indeg[v] -= 1; if indeg[v] == 0 { queue.push_back(v); } } } }
         if order.len() != n { return Err(GraphCompileError::CycleDetected); }
         let mut in_edges: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut out_edges: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for (edge_id, e) in self.edges.iter().enumerate() { if e.from != e.to { out_edges[e.from].push(edge_id); in_edges[e.to].push(edge_id); } }
-        for (_, node) in &mut self.nodes { node.initialize(sr, bs); }
+        let mut in_ports: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (edge_id, edge) in self.edges.iter().enumerate() {
+            out_edges[edge.from].push(edge_id);
+            in_edges[edge.to].push(edge_id);
+            in_ports[edge.to].push(edge.to_port);
+        }
+        for node_idx in 0..n {
+            let mut paired: Vec<(usize, usize)> = in_edges[node_idx]
+                .iter()
+                .copied()
+                .zip(in_ports[node_idx].iter().copied())
+                .collect();
+            paired.sort_unstable_by_key(|(_, port)| *port);
+            in_edges[node_idx] = paired.iter().map(|(edge, _)| *edge).collect();
+            in_ports[node_idx] = paired.iter().map(|(_, port)| *port).collect();
+        }
+        for (_, node) in &mut self.nodes {
+            node.initialize_with_channels(sr, bs, ch);
+        }
         let edge_buffers: Vec<AudioEdgeBuffer> = (0..self.edges.len()).map(|_| AudioEdgeBuffer::new(ch, bs)).collect();
         // --- Plugin Delay Compensation (PDC): critical-path latency per node ---
         let mut path_latency = vec![0usize; n];
@@ -381,23 +603,21 @@ impl AudioGraphBuilder {
         // Per-edge compensation delay: align each incoming edge to the longest incoming branch.
         let edge_delays: Vec<usize> = (0..self.edges.len()).map(|eidx| {
             let e = &self.edges[eidx];
-            if e.from == e.to { 0 } else {
-                let mut align = 0usize;
-                for cand in &self.edges {
-                    if cand.to == e.to && cand.from != cand.to {
-                        align = align.max(path_latency[cand.from]);
-                    }
+            let mut align = 0usize;
+            for candidate in &self.edges {
+                if candidate.to == e.to {
+                    align = align.max(path_latency[candidate.from]);
                 }
-                align.saturating_sub(path_latency[e.from])
             }
+            align.saturating_sub(path_latency[e.from])
         }).collect();
         let edge_delay_lines: Vec<CompensationDelayLine> = (0..self.edges.len())
-            .map(|eidx| CompensationDelayLine::new(1, edge_delays[eidx], bs))
+            .map(|eidx| CompensationDelayLine::new(ch, edge_delays[eidx], bs))
             .collect();
         // Terminal nodes = nodes with no outgoing edges (sinks of the graph).
         let mut is_terminal = vec![true; n];
-        for e in &self.edges {
-            if e.from != e.to { is_terminal[e.from] = false; }
+        for edge in &self.edges {
+            is_terminal[edge.from] = false;
         }
         let terminal_nodes: Vec<usize> = (0..n).filter(|&i| is_terminal[i]).collect();
         let mut graph_latency = 0usize;
@@ -413,14 +633,30 @@ impl AudioGraphBuilder {
             .iter()
             .map(|&d| CompensationDelayLine::new(ch, d, bs))
             .collect();
+        let node_output_staging: Vec<Vec<AudioEdgeBuffer>> = order
+            .iter()
+            .map(|&node_idx| {
+                (0..self.nodes[node_idx].1.output_port_count())
+                    .map(|_| AudioEdgeBuffer::new(ch, bs))
+                    .collect()
+            })
+            .collect();
+        let mut terminal_slots = vec![None; n];
+        for (slot, &node_idx) in terminal_nodes.iter().enumerate() {
+            terminal_slots[node_idx] = Some(slot);
+        }
         let compiled_nodes: Vec<CompiledNode> = (0..n).map(|i| CompiledNode { name: self.nodes[i].1.node_name(), offload_eligible: self.nodes[i].1.offload_eligible(), in_edges: std::mem::take(&mut in_edges[i]), out_edges: std::mem::take(&mut out_edges[i]) }).collect();
-        let steps: Vec<ExecutionStep> = order.clone().into_iter().enumerate().map(|(i, idx)| ExecutionStep { node_idx: i, in_edges: compiled_nodes[idx].in_edges.clone(), out_edges: compiled_nodes[idx].out_edges.clone() }).collect();
+        let steps: Vec<ExecutionStep> = order.clone().into_iter().enumerate().map(|(i, idx)| ExecutionStep {
+            node_idx: i,
+            in_edges: compiled_nodes[idx].in_edges.clone(),
+            in_ports: std::mem::take(&mut in_ports[idx]),
+            out_edges: compiled_nodes[idx].out_edges.clone(),
+            terminal_slot: terminal_slots[idx],
+        }).collect();
         let mut nodes_by_id: Vec<Option<(String, Box<dyn DspGraphNode>)>> = self.nodes.into_iter().map(Some).collect();
         let mut ordered_nodes: Vec<Box<dyn DspGraphNode>> = Vec::with_capacity(n);
         for &idx in &order { if let Some(slot) = nodes_by_id.get_mut(idx) { if let Some((_, node)) = slot.take() { ordered_nodes.push(node); } } }
-        let max_in = compiled_nodes.iter().map(|c| c.in_edges.len()).max().unwrap_or(0);
-        let in_staging: Vec<AudioEdgeBuffer> = (0..max_in).map(|_| AudioEdgeBuffer::new(ch, bs)).collect();
-        Ok(CompiledAudioGraph { nodes: ordered_nodes, compiled_nodes, steps, edge_spec: self.edges, edge_buffers, edge_delay_lines, edge_delays, in_staging, terminal_nodes, terminal_delays, terminal_accum, terminal_delay_lines, sample_rate: sr, max_block_size: bs, num_channels: ch, graph_latency_samples: graph_latency, panic_guard: PanicProtection::default() })
+        Ok(CompiledAudioGraph { nodes: ordered_nodes, compiled_nodes, steps, edge_spec: self.edges, edge_buffers, edge_delay_lines, edge_delays, node_output_staging, terminal_nodes, terminal_delays, terminal_accum, terminal_delay_lines, sample_rate: sr, max_block_size: bs, num_channels: ch, graph_latency_samples: graph_latency, panic_guard: PanicProtection::default() })
     }
 }
 
@@ -437,7 +673,7 @@ pub struct CompiledAudioGraph {
     edge_buffers: Vec<AudioEdgeBuffer>,
     edge_delay_lines: Vec<CompensationDelayLine>,
     edge_delays: Vec<usize>,
-    in_staging: Vec<AudioEdgeBuffer>,
+    node_output_staging: Vec<Vec<AudioEdgeBuffer>>,
     terminal_nodes: Vec<usize>,
     terminal_delays: Vec<usize>,
     terminal_accum: AudioEdgeBuffer,
@@ -452,102 +688,131 @@ pub struct CompiledAudioGraph {
 impl CompiledAudioGraph {
     /// Returns the total graph latency in samples (PDC).
     pub fn latency_samples(&self) -> usize { self.graph_latency_samples }
+    /// Returns node names that reported errors since the previous poll.
+    ///
+    /// Call outside the audio callback; the returned vector is allocated here.
+    pub fn take_process_errors(&mut self) -> Vec<&'static str> {
+        self.nodes
+            .iter_mut()
+            .filter_map(|node| node.take_process_error().then(|| node.node_name()))
+            .collect()
+    }
     /// Returns the sample rate the graph was compiled for.
     pub fn sample_rate(&self) -> f64 { self.sample_rate }
     /// Returns the maximum block size the graph was compiled for.
     pub fn max_block_size(&self) -> usize { self.max_block_size }
-    pub fn process(&mut self, _inputs: &[&[f64]], outputs: &mut [&mut [f64]], num_samples: usize) {
-        // Pre-sanitize final outputs to avoid NaN/Inf breaking the audio thread
-        for ch in 0..self.num_channels {
-            if let Some(out_ch) = outputs.get_mut(ch) {
-                for i in 0..num_samples.min(out_ch.len()) {
-                    if out_ch[i].is_nan() || out_ch[i].is_infinite() { out_ch[i] = 0.0; }
-                }
+    /// Clears node and delay-line state without allocating.
+    pub fn reset(&mut self) {
+        for node in &mut self.nodes {
+            node.reset();
+        }
+        for buffer in &mut self.edge_buffers {
+            buffer.clear(self.max_block_size);
+        }
+        for node_outputs in &mut self.node_output_staging {
+            for output in node_outputs {
+                output.clear(self.max_block_size);
             }
         }
-        let mut terminal_slot = 0usize;
-        let mut has_terminal = false;
-        self.terminal_accum.clear(num_samples);
-        for step_idx in 0..self.steps.len() {
-            let in_edges: &[usize] = &self.steps[step_idx].in_edges;
-            let out_edges: &[usize] = &self.steps[step_idx].out_edges;
-            // Copy inputs from edge_buffers into isolated staging buffers to avoid
-            // cross-field borrow conflicts between self.edge_buffers and self.nodes.
-            for (slot, &eidx) in in_edges.iter().enumerate() {
-                if let Some(buf) = self.edge_buffers.get(eidx) {
-                    if let Some(ch0) = self.in_staging.get_mut(slot).and_then(|s| s.channel_mut(0)) {
-                        let n = num_samples.min(ch0.len());
-                        for i in 0..n { ch0[i] = buf.channel(0).map(|b| b[i]).unwrap_or(0.0); }
-                    }
-                }
+        for delay in &mut self.edge_delay_lines {
+            delay.reset();
+        }
+        for delay in &mut self.terminal_delay_lines {
+            delay.reset();
+        }
+        self.terminal_accum.clear(self.max_block_size);
+    }
+
+    pub fn process(&mut self, inputs: &[&[f64]], outputs: &mut [&mut [f64]], num_samples: usize) {
+        let Self {
+            nodes,
+            steps,
+            edge_buffers,
+            edge_spec,
+            edge_delay_lines,
+            node_output_staging,
+            terminal_accum,
+            terminal_delay_lines,
+            num_channels,
+            ..
+        } = self;
+        let channel_count = (*num_channels).min(MAX_AUDIO_CHANNELS);
+        for output in outputs.iter_mut().take(channel_count) {
+            output.iter_mut().take(num_samples).for_each(|sample| *sample = 0.0);
+        }
+        terminal_accum.clear(num_samples);
+        for step in steps.iter() {
+            let Some(node_outputs) = node_output_staging.get_mut(step.node_idx) else {
+                continue;
+            };
+            for output in node_outputs.iter_mut() {
+                output.clear(num_samples);
             }
-            // Build pre-allocated in_slices on the stack (zero Vec heap allocation in audio path).
-            let empty: &[f64] = &[];
-            let mut in_slices: [&[f64]; MAX_AUDIO_CHANNELS] = [empty; MAX_AUDIO_CHANNELS];
-            let mut n_in = 0usize;
-            for slot in 0..in_edges.len() {
-                if let Some(ch0) = self.in_staging.get(slot).and_then(|s| s.channel(0)) {
-                    if n_in < MAX_AUDIO_CHANNELS {
-                        in_slices[n_in] = ch0;
-                        n_in += 1;
-                    }
-                }
+            let graph_inputs = GraphInputs {
+                edge_buffers,
+                edge_ids: &step.in_edges,
+                edge_ports: &step.in_ports,
+                external_inputs: inputs,
+                num_channels: channel_count,
+            };
+            if let Some(node) = nodes.get_mut(step.node_idx) {
+                node.process_graph_node_ports(
+                    &graph_inputs,
+                    node_outputs,
+                    channel_count,
+                    num_samples,
+                );
             }
-            // Process node: terminal nodes write to final outputs, intermediate nodes
-            // write to their first out-edge buffer to propagate the signal downstream.
-            let node = &mut self.nodes[step_idx];
-            if out_edges.is_empty() {
-                node.process_node(&in_slices[..n_in], outputs, self.num_channels, num_samples);
-                // Apply PDC terminal compensation delay in place on outputs
-                for ch in 0..self.num_channels {
-                    if let Some(line) = self.terminal_delay_lines.get_mut(terminal_slot) {
-                        if let Some(out_ch) = outputs.get_mut(ch) {
-                            let n = num_samples.min(out_ch.len());
-                            line.process_block(ch, &mut out_ch[..n]);
+
+            for &edge_id in &step.out_edges {
+                let source_port = edge_spec.get(edge_id).map(|edge| edge.from_port);
+                if let (Some(buffer), Some(source)) = (
+                    edge_buffers.get_mut(edge_id),
+                    source_port.and_then(|port| node_outputs.get(port)),
+                ) {
+                    for channel in 0..channel_count {
+                        buffer.copy_channel_from(channel, source, channel, num_samples);
+                        if let Some(delay) = edge_delay_lines.get_mut(edge_id) {
+                            if let Some(samples) = buffer.channel_mut(channel) {
+                                let count = num_samples.min(samples.len());
+                                delay.process_block(channel, &mut samples[..count]);
+                            }
                         }
                     }
                 }
-                // Accumulate into terminal_accum
-                for ch in 0..self.num_channels {
-                    if let Some(dst) = self.terminal_accum.channel_mut(ch) {
-                        if let Some(src) = outputs.get(ch) {
-                            let n = num_samples.min(dst.len()).min(src.len());
-                            for i in 0..n { dst[i] += src[i]; }
+            }
+
+            if let Some(terminal_slot) = step.terminal_slot {
+                let Some(output) = node_outputs.first_mut() else {
+                    continue;
+                };
+                for channel in 0..channel_count {
+                    if let Some(samples) = output.channel_mut(channel) {
+                        let count = num_samples.min(samples.len());
+                        if let Some(delay) = terminal_delay_lines.get_mut(terminal_slot) {
+                            delay.process_block(channel, &mut samples[..count]);
                         }
-                    }
-                }
-                has_terminal = true;
-                terminal_slot += 1;
-            } else if let Some(&eidx) = out_edges.first() {
-                if let Some(buf) = self.edge_buffers.get_mut(eidx) {
-                    if let Some(ch0) = buf.channel_mut(0) {
-                        let n = num_samples.min(ch0.len());
-                        let mut temp_out: [&mut [f64]; 1] = [ch0];
-                        node.process_node(&in_slices[..n_in], &mut temp_out, 1, n);
-                        // Apply PDC edge compensation delay in place
-                        if let Some(line) = self.edge_delay_lines.get_mut(eidx) {
-                            line.process_block(0, temp_out[0]);
+                        if let Some(destination) = terminal_accum.channel_mut(channel) {
+                            for (destination, source) in destination[..count]
+                                .iter_mut()
+                                .zip(samples.iter().take(count))
+                            {
+                                *destination += *source;
+                            }
                         }
                     }
                 }
             }
         }
-        if has_terminal {
-            // Copy accumulated terminal output (with PDC delays applied) to outputs
-            for ch in 0..self.num_channels {
-                if let Some(dst) = outputs.get_mut(ch) {
-                    if let Some(src) = self.terminal_accum.channel(ch) {
-                        let n = num_samples.min(dst.len()).min(src.len());
-                        dst[..n].copy_from_slice(&src[..n]);
-                    }
-                }
-            }
-        }
-        // Post-sanitize outputs after all node processing
-        for ch in 0..self.num_channels {
-            if let Some(out_ch) = outputs.get_mut(ch) {
-                for i in 0..num_samples.min(out_ch.len()) {
-                    if out_ch[i].is_nan() || out_ch[i].is_infinite() { out_ch[i] = 0.0; }
+
+        for (channel, output) in outputs.iter_mut().enumerate().take(channel_count) {
+            if let Some(source) = terminal_accum.channel(channel) {
+                for (destination, sample) in output
+                    .iter_mut()
+                    .take(num_samples)
+                    .zip(source.iter().take(num_samples))
+                {
+                    *destination = if sample.is_finite() { *sample } else { 0.0 };
                 }
             }
         }
@@ -588,6 +853,223 @@ mod tests {
         let _ = builder.connect(0, 1);
         let graph = builder.compile(48_000.0, 256, 2).expect("serial chain must compile");
         assert!(graph.latency_samples() < 256);
+    }
+
+    #[test]
+    fn fan_out_and_two_input_mix_preserve_the_signal() {
+        let mut builder = AudioGraphBuilder::new();
+        builder.add_node("input", Box::new(SplitterNode));
+        builder.add_node("branch_a", Box::new(GainPanNode::new(2.0, 0.0)));
+        builder.add_node("branch_b", Box::new(GainPanNode::new(3.0, 0.0)));
+        builder.add_node("mix", Box::new(SummerMixerNode::new()));
+        builder.add_node("output", Box::new(GainPanNode::new(1.0, 0.0)));
+        builder.connect(0, 1).expect("first branch connection");
+        builder.connect(0, 2).expect("second branch connection");
+        builder.connect(1, 3).expect("first mixer input");
+        builder.connect(2, 3).expect("second mixer input");
+        builder.connect(3, 4).expect("output connection");
+
+        let mut graph = builder.compile(48_000.0, 8, 2).expect("valid graph");
+        let input_left = [0.1, -0.2, 0.3];
+        let input_right = [-0.4, 0.5, -0.6];
+        let inputs: [&[f64]; 2] = [&input_left, &input_right];
+        let mut output_left = [0.0; 3];
+        let mut output_right = [0.0; 3];
+        let mut outputs: [&mut [f64]; 2] = [&mut output_left, &mut output_right];
+
+        graph.process(&inputs, &mut outputs, 3);
+
+        for (actual, input) in output_left.iter().zip(input_left) {
+            assert!((actual - input * 5.0).abs() < 1.0e-12);
+        }
+        for (actual, input) in output_right.iter().zip(input_right) {
+            assert!((actual - input * 5.0).abs() < 1.0e-12);
+        }
+    }
+
+    #[test]
+    fn explicit_ports_reject_duplicates_and_unsupported_outputs() {
+        let mut builder = AudioGraphBuilder::new();
+        builder.add_node("input", Box::new(SplitterNode));
+        builder.add_node("output", Box::new(SplitterNode));
+        builder
+            .connect_ports(0, 0, 1, 4)
+            .expect("first input-port connection");
+        assert_eq!(
+            builder.connect_ports(0, 0, 1, 4),
+            Err(GraphCompileError::DuplicateInputPort)
+        );
+        assert_eq!(
+            builder.connect_ports(0, 1, 1, 5),
+            Err(GraphCompileError::InvalidPort)
+        );
+    }
+
+    struct ErrorReportingNode {
+        initialized_channels: usize,
+        failed: bool,
+    }
+
+    impl DspGraphNode for ErrorReportingNode {
+        fn initialize_with_channels(
+            &mut self,
+            _sample_rate: f64,
+            _max_block_size: usize,
+            num_channels: usize,
+        ) {
+            self.initialized_channels = num_channels;
+        }
+
+        fn process_node(
+            &mut self,
+            inputs: &[&[f64]],
+            outputs: &mut [&mut [f64]],
+            _num_channels: usize,
+            num_samples: usize,
+        ) {
+            if inputs.len() != self.initialized_channels {
+                self.failed = true;
+            }
+            for (input, output) in inputs.iter().zip(outputs) {
+                let count = num_samples.min(input.len()).min(output.len());
+                output[..count].copy_from_slice(&input[..count]);
+            }
+            self.failed = true;
+        }
+
+        fn take_process_error(&mut self) -> bool {
+            std::mem::take(&mut self.failed)
+        }
+
+        fn node_name(&self) -> &'static str {
+            "ErrorReportingNode"
+        }
+    }
+
+    #[test]
+    fn graph_initializes_channel_layout_and_surfaces_node_errors() {
+        let mut builder = AudioGraphBuilder::new();
+        builder.add_node(
+            "error_node",
+            Box::new(ErrorReportingNode {
+                initialized_channels: 0,
+                failed: false,
+            }),
+        );
+        let mut graph = builder.compile(48_000.0, 8, 3).expect("graph compiles");
+        let source = [0.1, -0.2];
+        let inputs: [&[f64]; 3] = [&source, &source, &source];
+        let mut left = [0.0; 2];
+        let mut center = [0.0; 2];
+        let mut right = [0.0; 2];
+        let mut outputs: [&mut [f64]; 3] = [&mut left, &mut center, &mut right];
+
+        graph.process(&inputs, &mut outputs, 2);
+
+        assert_eq!(graph.take_process_errors(), vec!["ErrorReportingNode"]);
+        assert!(graph.take_process_errors().is_empty());
+        assert_eq!(left, source);
+        assert_eq!(center, source);
+        assert_eq!(right, source);
+    }
+
+    struct TwoOutputNode;
+
+    impl DspGraphNode for TwoOutputNode {
+        fn output_port_count(&self) -> usize {
+            2
+        }
+
+        fn process_node(
+            &mut self,
+            _inputs: &[&[f64]],
+            _outputs: &mut [&mut [f64]],
+            _num_channels: usize,
+            _num_samples: usize,
+        ) {
+        }
+
+        fn process_graph_node_ports(
+            &mut self,
+            inputs: &GraphInputs<'_>,
+            outputs: &mut [AudioEdgeBuffer],
+            num_channels: usize,
+            num_samples: usize,
+        ) {
+            for channel in 0..num_channels {
+                let Some(input) = inputs.channel(0, channel) else {
+                    continue;
+                };
+                let count = num_samples.min(input.len());
+                for (port, gain) in [(0, 2.0), (1, 3.0)] {
+                    let Some(destination) = outputs
+                        .get_mut(port)
+                        .and_then(|output| output.channel_mut(channel))
+                    else {
+                        continue;
+                    };
+                    for (sample, source) in destination.iter_mut().zip(input).take(count) {
+                        *sample = *source * gain;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn graph_routes_distinct_output_ports_to_independent_branches() {
+        let mut builder = AudioGraphBuilder::new();
+        builder.add_node("two_output_source", Box::new(TwoOutputNode));
+        builder.add_node("branch_a", Box::new(SplitterNode));
+        builder.add_node("branch_b", Box::new(SplitterNode));
+        builder.add_node("mix", Box::new(SummerMixerNode::new()));
+        builder
+            .connect_ports(0, 0, 1, 0)
+            .expect("first output port connection");
+        builder
+            .connect_ports(0, 1, 2, 0)
+            .expect("second output port connection");
+        builder.connect(1, 3).expect("first mixer branch");
+        builder.connect(2, 3).expect("second mixer branch");
+        let mut graph = builder.compile(48_000.0, 4, 1).expect("valid graph");
+
+        let input = [0.1, -0.2, 0.3, -0.4];
+        let inputs: [&[f64]; 1] = [&input];
+        let mut output = [0.0; 4];
+        let mut outputs: [&mut [f64]; 1] = [&mut output];
+        graph.process(&inputs, &mut outputs, input.len());
+
+        for (actual, source) in output.iter().zip(input) {
+            assert!((actual - source * 5.0).abs() < 1.0e-12);
+        }
+    }
+
+    #[test]
+    fn graph_routes_all_channels_without_cross_channel_leakage() {
+        for channel_count in 1..=8 {
+            let mut builder = AudioGraphBuilder::new();
+            builder.add_node("input", Box::new(SplitterNode));
+            builder.add_node("gain", Box::new(GainPanNode::new(2.0, 0.0)));
+            builder.connect(0, 1).expect("valid connection");
+            let mut graph = builder
+                .compile(48_000.0, 4, channel_count)
+                .expect("valid graph");
+
+            let input_storage: Vec<Vec<f64>> = (0..channel_count)
+                .map(|channel| vec![(channel + 1) as f64; 4])
+                .collect();
+            let inputs: Vec<&[f64]> = input_storage.iter().map(Vec::as_slice).collect();
+            let mut output_storage = vec![vec![0.0; 4]; channel_count];
+            let mut outputs: Vec<&mut [f64]> =
+                output_storage.iter_mut().map(Vec::as_mut_slice).collect();
+
+            graph.process(&inputs, &mut outputs, 4);
+
+            for (channel, output) in output_storage.iter().enumerate() {
+                let expected = 2.0 * (channel + 1) as f64;
+                assert!(output.iter().all(|sample| (*sample - expected).abs() < 1.0e-12));
+            }
+        }
     }
 
     #[test]

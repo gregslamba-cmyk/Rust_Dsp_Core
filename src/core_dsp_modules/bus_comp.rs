@@ -105,19 +105,44 @@ pub fn set_release_ms(c: &mut VcaBusComp, ms: f64) { c.release_ms = if ms.is_fin
 pub fn set_makeup_gain_db(c: &mut VcaBusComp, db: f64) { c.makeup_gain_db = if db.is_finite() { db.clamp(-20.0, 20.0) } else { 0.0 }; }
 pub fn set_input_imu(c: &mut VcaBusComp, imu: f64) { c.input_imu = if imu.is_finite() { imu.clamp(0.0, 1.0) } else { 0.0 }; }
 pub fn set_output_imu(c: &mut VcaBusComp, imu: f64) { c.output_imu = if imu.is_finite() { imu.clamp(0.0, 1.0) } else { 0.0 }; }
-pub fn set_sidechain_hpf_hz(c: &mut VcaBusComp, hz: f64) { c.hpf_freq_hz = if hz.is_finite() && hz > 0.0 { hz } else { 80.0 }; }
+pub fn set_sidechain_hpf_hz(c: &mut VcaBusComp, hz: f64) {
+    let frequency = if hz.is_finite() && hz > 0.0 {
+        hz
+    } else {
+        80.0
+    };
+    if frequency != c.hpf_freq_hz {
+        c.hpf_freq_hz = frequency;
+        let _ = c.sc_filter.configure(
+            c.sample_rate,
+            FilterType::HighPass,
+            c.hpf_freq_hz,
+            0.707,
+            0.0,
+        );
+    }
+}
 
 #[inline]
 pub fn process(c: &mut VcaBusComp, input: f64) -> f64 {
+    process_with_sidechain(c, input, None)
+}
+
+#[inline]
+pub fn process_with_sidechain(
+    c: &mut VcaBusComp,
+    input: f64,
+    sidechain: Option<f64>,
+) -> f64 {
     if !input.is_finite() { return 0.0; }
     let x = c.input_transformer.process(input, 1.0 + c.input_imu, c.input_imu * 0.6, 0.5);
-    let sc = c.sc_filter.process(x);
+    let key = sidechain.filter(|sample| sample.is_finite()).unwrap_or(x);
+    let sc = c.sc_filter.process(key);
     let level = c.rms.process(sc);
     let attack = c.attack_env.next(level);
     let release = c.release_env.next(level);
     let env = if level > c.last_env { attack } else { release };
     c.last_env = env;
-    let threshold_lin = 10.0_f64.powf(c.threshold_db / 20.0);
     let env_db = 20.0 * level.max(1e-10).log10();
     let over_db = env_db - c.threshold_db;
     let knee = c.knee_db.max(0.001);
@@ -137,6 +162,34 @@ pub fn process(c: &mut VcaBusComp, input: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::VcaBusComp;
+
     #[test] fn silence_in_silence_out() { let mut c = VcaBusComp::new(48_000.0); assert_eq!(super::process(&mut c, 0.0),0.0); }
     #[test] fn finite_output() { let mut c = VcaBusComp::new(48_000.0); for _ in 0..100 { let y=super::process(&mut c, 0.5); assert!(y.is_finite()); } }
+
+    #[test]
+    fn missing_or_non_finite_key_matches_internal_detection() {
+        let mut internal = VcaBusComp::new(48_000.0);
+        let mut fallback = VcaBusComp::new(48_000.0);
+
+        for sample in [0.1, 0.5, -0.3, 0.2] {
+            assert_eq!(super::process(&mut internal, sample), super::process_with_sidechain(&mut fallback, sample, Some(f64::NAN)));
+        }
+    }
+
+    #[test]
+    fn external_key_changes_gain_reduction_without_replacing_program_audio() {
+        let mut internal = VcaBusComp::new(48_000.0);
+        let mut external = VcaBusComp::new(48_000.0);
+        let mut differs = false;
+
+        for index in 0..256 {
+            let program = if index % 2 == 0 { 0.08 } else { -0.08 };
+            let key = if index % 2 == 0 { 0.8 } else { -0.8 };
+            let internal_output = super::process(&mut internal, program);
+            let external_output = super::process_with_sidechain(&mut external, program, Some(key));
+            differs |= (internal_output - external_output).abs() > 1e-9;
+        }
+
+        assert!(differs);
+    }
 }

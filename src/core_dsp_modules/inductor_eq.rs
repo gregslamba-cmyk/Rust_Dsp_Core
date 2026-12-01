@@ -18,6 +18,7 @@ pub struct InductorEq {
     mf: ZdfSvf,
     hf: ZdfSvf,
     sample_rate: f64,
+    hpf_enabled: bool,
 }
 
 impl Default for InductorEq {
@@ -33,6 +34,7 @@ impl InductorEq {
             mf: ZdfSvf::new(),
             hf: ZdfSvf::new(),
             sample_rate: sr,
+            hpf_enabled: false,
         }
     }
 
@@ -47,7 +49,12 @@ impl InductorEq {
     pub fn set_hpf(&mut self, freq_hz: f64) {
         let f = if freq_hz.is_finite() && freq_hz > 0.0 { freq_hz } else { 0.0 };
         if f > 0.0 {
-            let _ = self.hpf.configure(self.sample_rate, FilterType::HighPass, f, 0.707, 0.0, 0.0);
+            self.hpf_enabled = self
+                .hpf
+                .configure(self.sample_rate, FilterType::HighPass, f, 0.707, 0.0, 0.0);
+        } else {
+            self.hpf_enabled = false;
+            self.hpf.reset();
         }
     }
 
@@ -76,7 +83,11 @@ impl InductorEq {
     #[inline]
     pub fn process(&mut self, input: f64) -> f64 {
         if !input.is_finite() { return 0.0; }
-        let x = self.hpf.process(input);
+        let x = if self.hpf_enabled {
+            self.hpf.process(input)
+        } else {
+            input
+        };
         let x = self.lf.process(x);
         let x = self.mf.process(x);
         let out = self.hf.process(x);

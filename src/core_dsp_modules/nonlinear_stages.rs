@@ -244,7 +244,7 @@ impl SlewRateLimiter {
 
 #[derive(Clone, Copy, Debug)]
 pub struct AcCoupling {
-    /// Coefficiente del filtro passa-alto a 1 polo (alpha = tan(PI*fc/sr) / (1 + tan(...))).
+    /// Coefficiente del passa-alto bilineare: `alpha = 1 / (1 + tan(PI*fc/sr))`.
     alpha: f64,
     /// Ingresso precedente per canale (x[n-1]).
     last_in: [f64; 8],
@@ -278,7 +278,7 @@ impl AcCoupling {
         }
         let fc = cutoff_hz.unwrap_or(7.0).clamp(1.0, sample_rate * 0.25);
         let warped = (std::f64::consts::PI * fc / sample_rate).tan();
-        self.alpha = warped / (1.0 + warped);
+        self.alpha = 1.0 / (1.0 + warped);
         self.sample_rate = sample_rate;
         self.reset();
         true
@@ -706,6 +706,34 @@ mod tests {
         // Process sample using configured cutoff
         let res = ac.process(0.5, ch.min(7));
         assert!(res.is_finite());
+    }
+
+    #[test]
+    fn ac_coupling_preserves_audio_band_and_rejects_dc() {
+        let sample_rate = 48_000.0;
+        let mut ac = AcCoupling::new();
+        assert!(ac.configure(sample_rate, Some(7.0)));
+
+        let mut input_energy = 0.0;
+        let mut output_energy = 0.0;
+        for sample_index in 0..sample_rate as usize {
+            let input = 0.5
+                * (std::f64::consts::TAU * 440.0 * sample_index as f64 / sample_rate).sin();
+            let output = ac.process(input, 0);
+            if sample_index >= 2_048 {
+                input_energy += input * input;
+                output_energy += output * output;
+            }
+        }
+        let gain = (output_energy / input_energy).sqrt();
+        assert!((0.99..=1.01).contains(&gain), "440 Hz gain was {gain}");
+
+        ac.reset();
+        let mut output = 0.0;
+        for _ in 0..sample_rate as usize {
+            output = ac.process(0.25, 0);
+        }
+        assert!(output.abs() < 1e-6, "DC residue was {output}");
     }
 
     // ----------------------------------------------------------------------
