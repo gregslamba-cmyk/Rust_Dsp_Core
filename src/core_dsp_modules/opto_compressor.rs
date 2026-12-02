@@ -247,6 +247,9 @@ impl<T: Float> OptoCell<T> {
         self.slow_release_seconds = T::one();
     }
 
+    /// Restituisce la riduzione di guadagno corrente in dB.
+    pub fn reduction_db(&self) -> T { self.reduction_db }
+
     /// Calcola il coefficiente di polo IIR esponenziale a partire da tempo in secondi e sample rate:
     /// alpha = exp(-1 / (time * sample_rate))
     #[inline]
