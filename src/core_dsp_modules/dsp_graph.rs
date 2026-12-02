@@ -1113,3 +1113,187 @@ mod tests {
         for v in &out { assert!(!v.is_nan()); assert!(!v.is_infinite()); }
     }
 }
+
+// ============================================================================
+// Tool Event / FixedEventBuffer / ToolEngine / ToolGraphNode (top-level)
+// ============================================================================
+
+/// Single control / MIDI-style event tagged with a sample-accurate offset
+/// within the current audio block.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ToolEvent {
+    NoteOn { sample_offset: u32, note: u8, velocity: f64 },
+    NoteOff { sample_offset: u32, note: u8 },
+    ControlChange { sample_offset: u32, controller: u8, value: f64 },
+    PitchBend { sample_offset: u32, bend: f64 },
+    Trigger { sample_offset: u32 },
+    ParamMod { sample_offset: u32, param_id: u32, value: f64 },
+}
+
+/// Fixed-capacity, pre-allocated event buffer (zero heap allocations).
+#[derive(Debug, Clone)]
+pub struct FixedEventBuffer<const N: usize> {
+    events: [ToolEvent; N],
+    len: usize,
+}
+
+impl<const N: usize> FixedEventBuffer<N> {
+    pub fn new() -> Self {
+        Self { events: [ToolEvent::Trigger { sample_offset: 0 }; N], len: 0 }
+    }
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+    pub fn is_full(&self) -> bool { self.len == N }
+    pub fn push(&mut self, event: ToolEvent) -> bool {
+        if self.len >= N { return false; }
+        self.events[self.len] = event;
+        self.len += 1;
+        true
+    }
+    pub fn clear(&mut self) { self.len = 0; }
+    pub fn iter(&self) -> std::slice::Iter<'_, ToolEvent> { self.events[..self.len].iter() }
+}
+
+impl<const N: usize> Default for FixedEventBuffer<N> {
+    fn default() -> Self { Self::new() }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolEngineError { BufferFull, InvalidParameter, ProcessingError }
+
+/// Audio + event engine for tool-style modules.
+pub trait ToolEngine<const N: usize>: Send {
+    fn initialize(&mut self, sample_rate: f64, max_block_size: usize);
+    fn reset(&mut self);
+    fn process_events(&mut self, events: &FixedEventBuffer<N>, num_samples: usize) -> Result<(), ToolEngineError>;
+    fn process_audio(&mut self, inputs: &[&[f64]], outputs: &mut [&mut [f64]], num_channels: usize, num_samples: usize);
+}
+
+/// Adapts a [`ToolEngine`] into a [`DspGraphNode`] so tool modules can sit in
+/// a [`CompiledAudioGraph`] alongside [`MonoEngine`]-style nodes.
+pub struct ToolGraphNode<const N: usize, E: ToolEngine<N>> {
+    engine: E,
+    events: FixedEventBuffer<N>,
+    sample_rate: f64,
+    max_block_size: usize,
+    initialized: bool,
+}
+
+impl<const N: usize, E: ToolEngine<N>> ToolGraphNode<N, E> {
+    pub fn new(engine: E) -> Self {
+        Self { engine, events: FixedEventBuffer::new(), sample_rate: 48_000.0, max_block_size: 256, initialized: false }
+    }
+    pub fn push_event(&mut self, event: ToolEvent) -> bool { self.events.push(event) }
+    pub fn clear_events(&mut self) { self.events.clear(); }
+    pub fn pending_events(&self) -> usize { self.events.len() }
+}
+
+impl<const N: usize, E: ToolEngine<N> + Send> DspGraphNode for ToolGraphNode<N, E> {
+    fn initialize(&mut self, sample_rate: f64, max_block_size: usize) {
+        self.sample_rate = sample_rate;
+        self.max_block_size = max_block_size;
+        self.engine.initialize(sample_rate, max_block_size);
+        self.initialized = true;
+    }
+    fn reset(&mut self) { self.events.clear(); self.engine.reset(); }
+    fn process_node(&mut self, inputs: &[&[f64]], outputs: &mut [&mut [f64]], num_channels: usize, num_samples: usize) {
+        let _ = self.engine.process_events(&self.events, num_samples);
+        self.events.clear();
+        self.engine.process_audio(inputs, outputs, num_channels, num_samples);
+    }
+    fn node_name(&self) -> &'static str { "ToolGraphNode" }
+}
+
+// ============================================================================
+// Tests for ToolEvent / FixedEventBuffer / ToolEngine / ToolGraphNode
+// ============================================================================
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+
+    struct TestEngine {
+        received: Vec<ToolEvent>,
+        silence_input: bool,
+    }
+
+    impl TestEngine {
+        fn new() -> Self { Self { received: Vec::new(), silence_input: false } }
+    }
+
+    impl<const N: usize> ToolEngine<N> for TestEngine {
+        fn initialize(&mut self, _sample_rate: f64, _max_block_size: usize) {}
+        fn reset(&mut self) { self.received.clear(); }
+        fn process_events(&mut self, events: &FixedEventBuffer<N>, _num_samples: usize) -> Result<(), ToolEngineError> {
+            for ev in events.iter() { self.received.push(*ev); }
+            Ok(())
+        }
+        fn process_audio(&mut self, inputs: &[&[f64]], outputs: &mut [&mut [f64]], num_channels: usize, num_samples: usize) {
+            for ch in 0..num_channels.min(outputs.len()) {
+                if let Some(out) = outputs.get_mut(ch) {
+                    let n = num_samples.min(out.len());
+                    for i in 0..n {
+                        let sample = inputs.get(ch).and_then(|s| s.get(i)).copied().unwrap_or(0.0);
+                        out[i] = if self.silence_input { 0.0 } else { sample };
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tool_event_and_buffer_roundtrip() {
+        const N: usize = 16;
+        let mut buf = FixedEventBuffer::<N>::new();
+        assert!(buf.is_empty());
+        assert!(buf.push(ToolEvent::NoteOn { sample_offset: 10, note: 60, velocity: 0.8 }));
+        assert_eq!(buf.len(), 1);
+        assert!(buf.push(ToolEvent::ControlChange { sample_offset: 25, controller: 7, value: 0.5 }));
+        assert_eq!(buf.len(), 2);
+        assert!(!buf.is_full());
+        let events: Vec<ToolEvent> = buf.iter().copied().collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], ToolEvent::NoteOn { sample_offset: 10, note: 60, velocity: 0.8 });
+        assert_eq!(events[1], ToolEvent::ControlChange { sample_offset: 25, controller: 7, value: 0.5 });
+        buf.clear();
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn tool_buffer_full_extra_push_returns_false() {
+        const N: usize = 2;
+        let mut buf = FixedEventBuffer::<N>::new();
+        assert!(buf.push(ToolEvent::NoteOn { sample_offset: 0, note: 60, velocity: 0.9 }));
+        assert!(buf.push(ToolEvent::ControlChange { sample_offset: 1, controller: 0, value: 1.0 }));
+        assert!(buf.is_full());
+        assert!(!buf.push(ToolEvent::PitchBend { sample_offset: 2, bend: 0.0 }));
+        assert_eq!(buf.len(), N);
+    }
+
+    #[test]
+    fn tool_graph_node_processes_events_then_audio() {
+        const N: usize = 8;
+        let mut node = ToolGraphNode::<N, _>::new(TestEngine::new());
+        node.initialize(48_000.0, 256);
+        node.push_event(ToolEvent::NoteOn { sample_offset: 0, note: 60, velocity: 0.8 });
+        node.push_event(ToolEvent::ControlChange { sample_offset: 5, controller: 7, value: 0.5 });
+        assert_eq!(node.pending_events(), 2);
+        node.process_node(&[], &mut [], 1, 64);
+        node.clear_events();
+        assert_eq!(node.pending_events(), 0);
+        node.reset();
+        assert!(node.pending_events() == 0);
+    }
+
+    #[test]
+    fn tool_graph_node_reset_and_init() {
+        const N: usize = 4;
+        let engine = TestEngine::new();
+        let mut node = ToolGraphNode::<N, _>::new(engine);
+        node.initialize(44_100.0, 512);
+        node.push_event(ToolEvent::Trigger { sample_offset: 3 });
+        assert_eq!(node.pending_events(), 1);
+        node.reset();
+        assert_eq!(node.pending_events(), 0);
+        assert!(node.initialized);
+    }
+}

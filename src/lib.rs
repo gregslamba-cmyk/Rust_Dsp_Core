@@ -54,6 +54,8 @@ pub use core_dsp_modules::stem_splitter;
 pub use core_dsp_modules::arrangement_advisor;
 pub use core_dsp_modules::onnx_inference;
 
+pub use core_dsp_modules::dsp_graph::{ToolEvent, FixedEventBuffer, ToolEngine, ToolEngineError, ToolGraphNode};
+
 /// Re-export of all core-dsp modules for convenient `use core_dsp::*;`
 #[allow(unused_imports)]
 pub use core_dsp_modules::*;
