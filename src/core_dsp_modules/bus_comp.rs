@@ -33,6 +33,8 @@ pub struct VcaBusComp {
     output_imu: f64,
     makeup_gain_db: f64,
     hpf_freq_hz: f64,
+    /// Ultimo valore di riduzione guadagno calcolato (positivo = attenuazione), per telemetria.
+    last_gr_db: f64,
 }
 
 impl Default for VcaBusComp {
@@ -67,6 +69,7 @@ impl VcaBusComp {
             attack_ms: 1.0, release_ms: 100.0,
             input_imu: 0.5, output_imu: 0.5,
             makeup_gain_db: 0.0, hpf_freq_hz: 80.0,
+            last_gr_db: 0.0,
         }
     }
 
@@ -94,6 +97,13 @@ impl VcaBusComp {
         self.attack_env.reset();
         self.release_env.reset();
         self.last_env = 0.0;
+        self.last_gr_db = 0.0;
+    }
+
+    /// Restituisce l'ultima riduzione guadagno calcolata in dB (positivo = attenuazione).
+    #[inline]
+    pub fn gain_reduction_db(&self) -> f64 {
+        self.last_gr_db
     }
 }
 
@@ -151,6 +161,7 @@ pub fn process_with_sidechain(
     } else {
         (over_db * over_db) / (8.0 * knee * (c.ratio - 1.0).max(0.001))
     };
+    c.last_gr_db = gr_db;
     let gr_lin = 10.0_f64.powf(-gr_db / 20.0);
     let x = x * gr_lin;
     let x = c.output_transformer.process(x, 1.0 + c.output_imu, c.output_imu * 0.6, 0.5);
