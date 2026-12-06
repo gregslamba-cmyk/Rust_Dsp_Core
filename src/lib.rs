@@ -55,6 +55,8 @@ pub use core_dsp_modules::arrangement_advisor;
 pub use core_dsp_modules::onnx_inference;
 
 pub use core_dsp_modules::dsp_graph::{ToolEvent, FixedEventBuffer, ToolEngine, ToolEngineError, ToolGraphNode};
+pub use core_dsp_modules::nonlinear_stages::AdaaLut4096;
+pub use core_dsp_modules::resampler_bitdepth::ContinuousSampleReader;
 
 /// Re-export of all core-dsp modules for convenient `use core_dsp::*;`
 #[allow(unused_imports)]
