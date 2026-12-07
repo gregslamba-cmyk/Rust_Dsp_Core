@@ -237,7 +237,10 @@ impl SolidStateStage {
         let params = model.params();
         let s = sample_rate.max(1.0);
         let c_alpha = tpt_alpha(params.crossover_hz, s);
-        let m_alpha = tpt_alpha(12000.0, s);
+        // Miller roll-off sulla banda alta: corner >= 28 kHz (clampato sotto Nyquist)
+        // affinché la risposta fino a 20 kHz resti completamente aperta.
+        let m_hz = 28_000.0_f64.min(s * 0.49);
+        let m_alpha = tpt_alpha(m_hz, s);
         Self {
             model,
             params,
@@ -254,7 +257,10 @@ impl SolidStateStage {
     pub fn configure(&mut self, sample_rate: f64) {
         self.sample_rate = sample_rate.max(1.0);
         self.c_alpha = tpt_alpha(self.params.crossover_hz, self.sample_rate);
-        self.m_alpha = tpt_alpha(12000.0, self.sample_rate);
+        // Miller roll-off sulla banda alta: corner >= 28 kHz (clampato sotto Nyquist)
+        // affinché la risposta fino a 20 kHz resti completamente aperta.
+        let m_hz = 28_000.0_f64.min(self.sample_rate * 0.49);
+        self.m_alpha = tpt_alpha(m_hz, self.sample_rate);
         self.bias_tanh = self.params.bias.tanh();
         self.reset();
     }
