@@ -198,20 +198,44 @@ impl TapeEmphasis {
 struct HeadBump {
     filter: ZdfSvf,
     enabled: bool,
+    gain_scale: f64, // 0.0 = flat, 1.0 = full hardware bump
+    sample_rate: f64,
+    frequency: f64,
+    q: f64,
+    base_gain_db: f64,
 }
 
 impl Default for HeadBump {
     fn default() -> Self {
-        Self { filter: ZdfSvf::new(), enabled: false }
+        Self { filter: ZdfSvf::new(), enabled: false, gain_scale: 1.0, sample_rate: 48000.0, frequency: 0.0, q: 0.0, base_gain_db: 0.0 }
     }
 }
 
 impl HeadBump {
     fn configure(&mut self, sample_rate: f64, speed: TapeSpeed) -> bool {
+        self.sample_rate = sample_rate;
+        self.frequency = speed.head_bump_hz();
+        self.q = speed.head_bump_q();
+        self.base_gain_db = speed.head_bump_gain_db();
         let ok = self.filter.configure(sample_rate, FilterType::Bell,
-            speed.head_bump_hz(), speed.head_bump_q(), speed.head_bump_gain_db(), 0.0);
+            self.frequency, self.q, self.base_gain_db * self.gain_scale, 0.0);
         self.enabled = ok;
         ok
+    }
+
+    /// Sets the head bump gain scale (0.0 = flat, 1.0 = full hardware bump).
+    pub fn set_gain_scale(&mut self, scale: f64) {
+        self.gain_scale = scale.clamp(0.0, 1.0);
+        if self.enabled {
+            let _ = self.filter.configure(
+                self.sample_rate,
+                FilterType::Bell,
+                self.frequency,
+                self.q,
+                self.base_gain_db * self.gain_scale,
+                0.0,
+            );
+        }
     }
 
     #[inline]
@@ -231,11 +255,12 @@ struct GapLoss {
     state: f64,
     alpha: f64,
     enabled: bool,
+    rolloff_scale: f64, // 0.0 = no rolloff, 1.0 = full hardware rolloff
 }
 
 impl Default for GapLoss {
     fn default() -> Self {
-        Self { state: 0.0, alpha: 0.0, enabled: false }
+        Self { state: 0.0, alpha: 0.0, enabled: false, rolloff_scale: 1.0 }
     }
 }
 
@@ -257,9 +282,16 @@ impl GapLoss {
         true
     }
 
+    /// Sets the HF rolloff scale (0.0 = flat, 1.0 = full hardware rolloff).
+    pub fn set_rolloff_scale(&mut self, scale: f64) {
+        self.rolloff_scale = scale.clamp(0.0, 1.0);
+        // Alpha scales with rolloff: 0 = no filtering (alpha = 0), 1 = full alpha
+        self.alpha *= self.rolloff_scale;
+    }
+
     #[inline]
     fn process(&mut self, input: f64) -> f64 {
-        if !self.enabled {
+        if !self.enabled || self.rolloff_scale <= 0.0 {
             return input;
         }
         self.state += self.alpha * (input - self.state);
@@ -339,16 +371,63 @@ impl WowFlutter {
     }
 }
 
+/// Simple adjacent-channel crosstalk (1-pole coupling).
+struct Crosstalk {
+    state: [f64; 2],
+    alpha: f64,
+    enabled: bool,
+}
+
+impl Default for Crosstalk {
+    fn default() -> Self {
+        Self { state: [0.0, 0.0], alpha: 0.0, enabled: false }
+    }
+}
+
+impl Crosstalk {
+    fn configure(&mut self, sample_rate: f64, crosstalk_db: f64) {
+        if !sample_rate.is_finite() || sample_rate <= 0.0 || crosstalk_db <= -90.0 {
+            self.enabled = false;
+            return;
+        }
+        // Convert crosstalk dB to linear coupling coefficient
+        // -60 dB = 0.001, -40 dB = 0.01, -20 dB = 0.1
+        let coupling = 10.0_f64.powf(crosstalk_db / 20.0);
+        // One-pole coupling filter at ~1 kHz
+        let fc = 1000.0;
+        let g = (std::f64::consts::PI * fc / sample_rate).tan();
+        self.alpha = g / (1.0 + g) * coupling;
+        self.enabled = self.alpha > 1e-6;
+        self.state = [0.0, 0.0];
+    }
+
+    #[inline]
+    fn process(&mut self, input: f64, channel: usize) -> f64 {
+        if !self.enabled || channel >= 2 {
+            return input;
+        }
+        let other = 1 - channel;
+        // Cross-couple from other channel
+        let coupled = self.state[other];
+        self.state[channel] += self.alpha * (input - self.state[channel]);
+        flush_denormal(input + coupled)
+    }
+
+    fn reset(&mut self) {
+        self.state = [0.0, 0.0];
+    }
+}
+
 /// Complete tape physics engine combining all components.
 ///
 /// Processing order per sample:
 /// 1. Pre-emphasis (recording EQ)
 /// 2. Head bump resonance
-/// 3. Input gain + AC bias
+/// 3. Input gain + AC-symmetric bias modulation
 /// 4. Jiles-Atherton hysteresis saturation
 /// 5. Wow & Flutter (pitch modulation)
 /// 6. De-emphasis (playback EQ)
-/// 7. Output gain
+/// 7. Output gain with AC coupling (DC blocker)
 pub struct TapePhysics {
     sample_rate: f64,
     speed: TapeSpeed,
@@ -358,10 +437,13 @@ pub struct TapePhysics {
     gap_loss: GapLoss,
     hysteresis: JilesAtherton,
     wow_flutter: WowFlutter,
+    crosstalk: Crosstalk,
     input_gain: f64,
     saturation: f64,
     bias: f64,
     output_gain: f64,
+    /// AC coupling (DC blocker) after output stage to guarantee 0.0 in -> 0.0 out.
+    ac_coupling: crate::core_dsp_modules::nonlinear_stages::AcCoupling,
 }
 
 impl Default for TapePhysics {
@@ -375,10 +457,12 @@ impl Default for TapePhysics {
             gap_loss: GapLoss::default(),
             hysteresis: JilesAtherton::new_tape(),
             wow_flutter: WowFlutter::default(),
+            crosstalk: Crosstalk::default(),
             input_gain: 1.0,
             saturation: 0.0,
             bias: 0.0,
             output_gain: 1.0,
+            ac_coupling: crate::core_dsp_modules::nonlinear_stages::AcCoupling::new(),
         }
     }
 }
@@ -398,7 +482,9 @@ impl TapePhysics {
         let ok1 = self.emphasis.configure(sample_rate, speed, standard);
         let ok2 = self.head_bump.configure(sample_rate, speed);
         let ok3 = self.gap_loss.configure(sample_rate, speed);
-        ok1 && ok2 && ok3
+        // AC coupling: 7 Hz high-pass to block DC while preserving audio band
+        let ok4 = self.ac_coupling.configure(sample_rate, Some(7.0));
+        ok1 && ok2 && ok3 && ok4
     }
 
     /// Sets drive: input gain (dB), saturation (0..1), AC bias (0..1).
@@ -413,6 +499,21 @@ impl TapePhysics {
         self.gap_loss.enabled = self.saturation > 0.0 || (self.input_gain - 1.0).abs() > 0.0 || self.bias > 0.0;
     }
 
+    /// Sets head bump gain scale (0.0 = flat, 1.0 = full hardware bump).
+    pub fn set_head_bump_gain(&mut self, scale: f64) {
+        self.head_bump.set_gain_scale(scale);
+    }
+
+    /// Sets HF rolloff scale (0.0 = flat, 1.0 = full hardware rolloff).
+    pub fn set_hf_rolloff(&mut self, scale: f64) {
+        self.gap_loss.set_rolloff_scale(scale);
+    }
+
+    /// Sets crosstalk amount in dB (negative values, e.g. -60 dB).
+    pub fn set_crosstalk(&mut self, crosstalk_db: f64) {
+        self.crosstalk.configure(self.sample_rate, crosstalk_db);
+    }
+
     /// Sets wow & flutter depth in milliseconds.
     pub fn set_wow_flutter(&mut self, wow_depth_ms: f64, flutter_depth_ms: f64) {
         self.wow_flutter.configure(self.sample_rate, wow_depth_ms, flutter_depth_ms);
@@ -423,18 +524,49 @@ impl TapePhysics {
         self.output_gain = 10.0_f64.powf(gain_db / 20.0);
     }
 
-    /// Processes a single sample through the full tape chain.
+    /// Processes a single sample through the full tape chain (mono).
     #[inline]
     pub fn process_sample(&mut self, input: f64) -> f64 {
-        let x = if input.is_finite() { input } else { 0.0 };
-        let x = self.emphasis.process_pre(x);
-        let x = self.head_bump.process(x);
-        let x = self.gap_loss.process(x);
-        let x = x * self.input_gain + self.bias * 0.1;
-        let x = self.hysteresis.process(x);
-        let x = self.wow_flutter.process_sample(x);
-        let x = self.emphasis.process_de(x);
-        let out = x * self.output_gain;
+        let mut x = if input.is_finite() { input } else { 0.0 };
+        x = self.emphasis.process_pre(x);
+        x = self.head_bump.process(x);
+        x = self.gap_loss.process(x);
+        x *= self.input_gain;
+        // AC-symmetric bias: linear modulation proportional to the signal, preserving zero mean.
+        if self.bias != 0.0 {
+            let bias_mod = self.bias * 0.1;
+            x *= 1.0 + bias_mod;
+        }
+        x = self.hysteresis.process(x);
+        x = self.wow_flutter.process_sample(x);
+        x = self.emphasis.process_de(x);
+        let mut out = x * self.output_gain;
+        // AC coupling on output: block any residual DC (guarantees 0.0 in -> 0.0 out).
+        out = self.ac_coupling.process(out, 0);
+        if out.is_finite() { out } else { 0.0 }
+    }
+
+    /// Processes a sample with crosstalk coupling (for stereo: call with channel 0 then 1).
+    #[inline]
+    pub fn process_sample_stereo(&mut self, input: f64, channel: usize) -> f64 {
+        let mut x = if input.is_finite() { input } else { 0.0 };
+        x = self.emphasis.process_pre(x);
+        x = self.head_bump.process(x);
+        x = self.gap_loss.process(x);
+        x *= self.input_gain;
+        // AC-symmetric bias: linear modulation proportional to the signal, preserving zero mean.
+        if self.bias != 0.0 {
+            let bias_mod = self.bias * 0.1;
+            x *= 1.0 + bias_mod;
+        }
+        x = self.hysteresis.process(x);
+        x = self.wow_flutter.process_sample(x);
+        x = self.emphasis.process_de(x);
+        let mut out = x * self.output_gain;
+        // Apply crosstalk coupling between adjacent channels
+        out = self.crosstalk.process(out, channel);
+        // AC coupling on output: block any residual DC (guarantees 0.0 in -> 0.0 out).
+        out = self.ac_coupling.process(out, channel);
         if out.is_finite() { out } else { 0.0 }
     }
 
@@ -456,6 +588,9 @@ impl TapePhysics {
         self.head_bump.reset();
         self.hysteresis.reset();
         self.wow_flutter.reset();
+        self.gap_loss.reset();
+        self.crosstalk.reset();
+        self.ac_coupling.reset();
     }
 }
 

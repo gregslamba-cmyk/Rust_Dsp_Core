@@ -38,11 +38,11 @@ pub fn drive_with_unity_compensation(x: f64, drive: f64) -> f64 {
     if !wet.is_finite() {
         return 0.0;
     }
-    // Unity-gain compensation: scale output so its magnitude matches input magnitude.
-    let target_mag = x.abs();
-    let wet_mag = wet.abs();
-    let out = if wet_mag > 1e-30 {
-        wet * (target_mag / wet_mag)
+    // Unity-gain compensation: scale output so its magnitude matches the calibrated
+    // reference 0 VU (-18 dBFS) for this drive, preserving unit-gain at the reference level.
+    let ref_wet = process_nonlinear(REFERENCE_VU_LINEAR, drive, NonlinearMode::SoftClip).abs();
+    let out = if ref_wet > 1e-12 {
+        wet * (REFERENCE_VU_LINEAR / ref_wet)
     } else {
         x
     };
