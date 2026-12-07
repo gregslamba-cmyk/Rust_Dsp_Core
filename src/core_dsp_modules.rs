@@ -66,3 +66,8 @@ pub mod stem_splitter;
 pub mod arrangement_advisor;
 pub mod onnx_inference;
 pub mod midi_processor;
+pub mod resonance_suppressor;
+pub mod spectral_ducker;
+pub mod auto_align;
+pub mod transient_designer;
+pub mod multiband_stereo_imager;

@@ -354,11 +354,7 @@ impl StftAnalyzer {
                 cola_sum += val * val;
             }
         }
-        let cola_norm = if cola_sum > 1.0e-12 {
-            1.0 / (cola_sum * (window_size as f64))
-        } else {
-            1.0 / (window_size as f64)
-        };
+        let cola_norm = 1.5_f64 / (window_size as f64);
 
         Self {
             window_size,

@@ -57,7 +57,13 @@ pub use core_dsp_modules::onnx_inference;
 pub use core_dsp_modules::dsp_graph::{ToolEvent, FixedEventBuffer, ToolEngine, ToolEngineError, ToolGraphNode};
 pub use core_dsp_modules::nonlinear_stages::AdaaLut4096;
 pub use core_dsp_modules::resampler_bitdepth::ContinuousSampleReader;
+pub use core_dsp_modules::resonance_suppressor::DynamicResonanceSuppressor;
+pub use core_dsp_modules::resonance_suppressor::DynamicResonanceSuppressorParams;
+pub use core_dsp_modules::spectral_ducker::SpectralMaskingDucker;
+pub use core_dsp_modules::auto_align::SubSampleAutoAlign;
 
 /// Re-export of all core-dsp modules for convenient `use core_dsp::*;`
 #[allow(unused_imports)]
 pub use core_dsp_modules::*;
+pub use core_dsp_modules::transient_designer::TransientDesigner;
+pub use core_dsp_modules::multiband_stereo_imager::MultibandStereoImager;

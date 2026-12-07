@@ -95,6 +95,38 @@ pub trait DspGraphNode: Send {
     fn node_name(&self) -> &'static str { "DspGraphNode" }
 }
 
+/// Enum delle modalità di collegamento stereo/surround per il rilevatore chiave sidechain.
+/// Off = disabilitato, GangedParams = parametri accoppiati, IndependentSidechainLink = collegamento indipendente
+/// con detector condiviso max(|key_L|, |key_R|) sulle coppie L/R, Ls/Rs, Lb/Rb.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StereoLinkMode {
+    #[default]
+    Off,
+    GangedParams,
+    IndependentSidechainLink,
+}
+
+/// Rilevatore chiave sidechain per coppia stereo/surround: calcola max(|L|, |R|)
+/// con isolamento assoluto del canale .1 LFE (indice 3 in 5.1/7.1).
+///
+/// LFE isolation significa che il canale LFE non partecipa mai al calcolo della gain reduction
+/// condivisa; le sue chiave sono escluse anche se presenti nel buffer canali.
+#[derive(Clone, Copy, Debug)]
+pub struct SidechainAuxDetector {
+    sample_rate: f64,
+    hpf_enabled: bool,
+    hpf_coef: f64,
+    hpf_state: f64,
+}
+
+/// Matrice di coppie adiacenti per layout surround: mappa le coppie (L/R, Ls/Rs, Lb/Rb)
+/// e garantisce l'isolamento assoluto del canale .1 LFE.
+#[derive(Clone, Copy, Debug)]
+pub struct SurroundAdjacentPairs {
+    pub pairs: [(usize, usize); 4],
+    pub lfe_isolated: bool,
+}
+
 /// Read-only view of a node's connected input ports for one audio block.
 pub struct GraphInputs<'a> {
     edge_buffers: &'a [AudioEdgeBuffer],
@@ -129,6 +161,108 @@ impl GraphInputs<'_> {
         let edge_position = self.edge_ports.iter().position(|&candidate| candidate == port)?;
         let edge_id = *self.edge_ids.get(edge_position)?;
         self.edge_buffers.get(edge_id)?.channel(channel)
+    }
+}
+
+/// Calcola la gain reduction condivisa per modalità stereo/surround link
+/// usando il detector max(|key_L|, |key_R|) sulle coppie adiacenti
+/// con isolamento assoluto del canale .1 LFE (indice 3 in 5.1/7.1).
+pub fn compute_linked_gain_reduction(
+    key_signals: &[&[f64]],
+    link_mode: StereoLinkMode,
+    adjacent_pairs: &[(usize, usize); 4],
+    lfe_index: Option<usize>,
+) -> f64 {
+    if key_signals.is_empty() {
+        return 0.0;
+    }
+    match link_mode {
+        StereoLinkMode::Off => 0.0,
+        StereoLinkMode::GangedParams | StereoLinkMode::IndependentSidechainLink => {
+            let mut max_gr = 0.0;
+            for &(a, b) in adjacent_pairs.iter() {
+                if a == usize::MAX || b == usize::MAX {
+                    continue;
+                }
+                if let Some(lfe) = lfe_index {
+                    if a == lfe || b == lfe {
+                        continue; // isolamento assoluto LFE
+                    }
+                }
+                let key_a = key_signals.get(a).and_then(|ch| ch.first()).copied().unwrap_or(0.0);
+                let key_b = key_signals.get(b).and_then(|ch| ch.first()).copied().unwrap_or(0.0);
+                let pair_gr = key_a.abs().max(key_b.abs());
+                if pair_gr > max_gr {
+                    max_gr = pair_gr;
+                }
+            }
+            // Fallback: se nessuna coppia valida, usa max su tutti i canali non-LFE
+            if max_gr == 0.0 {
+                for (i, ch) in key_signals.iter().enumerate() {
+                    if let Some(lfe) = lfe_index {
+                        if i == lfe {
+                            continue;
+                        }
+                    }
+                    if let Some(&sample) = ch.first() {
+                        let gr = sample.abs();
+                        if gr > max_gr {
+                            max_gr = gr;
+                        }
+                    }
+                }
+            }
+            max_gr
+        }
+    }
+}
+
+/// Applica la gain reduction condivisa a tutti i canali collegati.
+/// LFE viene saltato se lfe_index è Some.
+pub fn apply_linked_gain_reduction(
+    channels: &mut [&mut [f64]],
+    gr: f64,
+    lfe_index: Option<usize>,
+) {
+    if gr <= 0.0 {
+        return;
+    }
+    let gain = 1.0 - gr.clamp(0.0, 1.0);
+    for (i, ch) in channels.iter_mut().enumerate() {
+        if let Some(lfe) = lfe_index {
+            if i == lfe {
+                continue;
+            }
+        }
+        for sample in ch.iter_mut() {
+            *sample *= gain;
+        }
+    }
+}
+
+/// Costruisce la lista di coppie adiacenti per il layout di canali specificato,
+/// con isolamento LFE per 5.1 (indice 3) e 7.1 (indice 3).
+/// Restituisce array di 4 coppie (usize::MAX, usize::MAX) per slot vuoti.
+pub fn build_surround_adjacent_pairs(channel_count: usize) -> [(usize, usize); 4] {
+    match channel_count {
+        1 => [(usize::MAX, usize::MAX); 4], // Mono
+        2 => [(0, 1), (usize::MAX, usize::MAX), (usize::MAX, usize::MAX), (usize::MAX, usize::MAX)], // Stereo L/R
+        3 => [(0, 2), (2, 1), (usize::MAX, usize::MAX), (usize::MAX, usize::MAX)], // LCR: L<->C<->R
+        4 => [(0, 1), (2, 3), (usize::MAX, usize::MAX), (usize::MAX, usize::MAX)], // Quad: L<->R, Ls<->Rs
+        5 => [(0, 1), (0, 2), (2, 1), (usize::MAX, usize::MAX)], // 5.0: L<->R, L<->C<->R
+        6 => [(0, 1), (0, 2), (2, 1), (4, 5)], // 5.1: L<->R, L<->C<->R, Ls<->Rs; LFE(3) isolato
+        7 => [(0, 1), (4, 5), (5, 6), (usize::MAX, usize::MAX)], // 7.0: L<->R, Ls<->Rs, Lrs<->Rrs
+        8 => [(0, 1), (4, 5), (6, 7), (usize::MAX, usize::MAX)], // 7.1: L<->R, Ls<->Rs, Lrs<->Rrs; LFE(3) isolato
+        _ => [(usize::MAX, usize::MAX); 4],
+    }
+}
+
+/// Restituisce l'indice LFE per il channel count (None se assente).
+/// 5.1 (6ch) -> index 3, 7.1 (8ch) -> index 3.
+pub fn lfe_index_for_channel_count(channel_count: usize) -> Option<usize> {
+    match channel_count {
+        6 | 8 => Some(3),
+        _ => None,
     }
 }
 
@@ -1202,6 +1336,128 @@ impl<const N: usize, E: ToolEngine<N> + Send> DspGraphNode for ToolGraphNode<N, 
         self.engine.process_audio(inputs, outputs, num_channels, num_samples);
     }
     fn node_name(&self) -> &'static str { "ToolGraphNode" }
+}
+
+// ============================================================================
+// Regressioni sidechain aux + stereo/surround link [GRAPH-SIDECHAIN-LINK-01]
+// ============================================================================
+#[cfg(test)]
+mod sidechain_link_tests {
+    use super::*;
+
+    #[test]
+    fn stereo_link_max_peak_detector() {
+        let link_mode = StereoLinkMode::IndependentSidechainLink;
+        let pairs = build_surround_adjacent_pairs(2);
+        let lfe = lfe_index_for_channel_count(2);
+
+        let k0 = [-0.8, 0.0];
+        let k1 = [0.3, 0.0];
+        let keys: [&[f64]; 2] = [&k0, &k1];
+        let gr = compute_linked_gain_reduction(&keys, link_mode, &pairs, lfe);
+        assert_eq!(gr, 0.8);
+        assert_eq!(lfe, None);
+    }
+
+    #[test]
+    fn stereo_link_5_1_lfe_isolation() {
+        let link_mode = StereoLinkMode::IndependentSidechainLink;
+        let pairs = build_surround_adjacent_pairs(6);
+        let lfe = lfe_index_for_channel_count(6);
+        assert_eq!(lfe, Some(3));
+
+        let silent = [0.0, 0.0];
+        let strong_lfe = [0.99, 0.0];
+        let light_lr = [-0.2, -0.2];
+        let mut keys: [&[f64]; 6] = [&silent; 6];
+        keys[3] = &strong_lfe;
+        keys[0] = &light_lr; // L/R leggera
+        let gr = compute_linked_gain_reduction(&keys, link_mode, &pairs, lfe);
+        assert!((gr - 0.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stereo_link_7_1_lfe_isolation() {
+        let link_mode = StereoLinkMode::IndependentSidechainLink;
+        let pairs = build_surround_adjacent_pairs(8);
+        let lfe = lfe_index_for_channel_count(8);
+        assert_eq!(lfe, Some(3));
+
+        let silent = [0.0, 0.0];
+        let strong_lfe = [1.0, 1.0];
+        let lr = [0.5, 0.5];
+        let lsrs = [0.3, 0.3];
+        let lrsrrs = [0.7, 0.7];
+        let mut keys: [&[f64]; 8] = [&silent; 8];
+        keys[3] = &strong_lfe; // LFE escluso
+        keys[0] = &lr;         // L/R
+        keys[4] = &lsrs;       // Ls/Rs
+        keys[6] = &lrsrrs;     // Lrs/Rrs
+        let gr = compute_linked_gain_reduction(&keys, link_mode, &pairs, lfe);
+        assert!((gr - 0.7).abs() < 1e-9);
+    }
+
+    #[test]
+    fn apply_linked_gain_reduction_skips_lfe() {
+        let mut ch0 = [0.5, -0.25]; // canale normale indice 0
+        let mut ch1 = [0.0, 0.0];   // canale indice 1
+        let mut ch2 = [0.0, 0.0];   // canale indice 2
+        let mut ch3 = [0.9, -0.9];  // LFE canale indice 3
+        let mut channels: [&mut [f64]; 4] = [&mut ch0, &mut ch1, &mut ch2, &mut ch3];
+
+        apply_linked_gain_reduction(&mut channels, 0.4, Some(3));
+
+        let gain = 1.0 - 0.4; // 0.6
+        // ch0 dovrebbe essere attenuato di gain=0.6 -> 0.5 * 0.6 = 0.3
+        assert!((ch0[0] - 0.5 * gain).abs() < 1e-9);
+        // LFE (indice 3) non deve essere modificato
+        assert_eq!(ch3, [0.9, -0.9]);
+    }
+
+    #[test]
+    fn link_mode_off_returns_zero() {
+        let pairs = build_surround_adjacent_pairs(2);
+        let k0 = [1.0, 0.0];
+        let k1 = [1.0, 0.0];
+        let keys: [&[f64]; 2] = [&k0, &k1];
+        let gr = compute_linked_gain_reduction(&keys, StereoLinkMode::Off, &pairs, None);
+        assert_eq!(gr, 0.0);
+    }
+
+    #[test]
+    fn silence_at_rest_sidechain_link() {
+        let pairs = build_surround_adjacent_pairs(8);
+        let lfe = lfe_index_for_channel_count(8);
+        let silent = [0.0, 0.0];
+        let keys: [&[f64]; 8] = [&silent; 8];
+
+        let gr = compute_linked_gain_reduction(&keys, StereoLinkMode::IndependentSidechainLink, &pairs, lfe);
+        assert_eq!(gr, 0.0);
+        assert!(gr.is_finite());
+
+        let mut zero0 = [0.0, 0.0];
+        let mut zero1 = [0.0, 0.0];
+        let mut channels: [&mut [f64]; 2] = [&mut zero0, &mut zero1];
+        apply_linked_gain_reduction(&mut channels, gr, lfe);
+        assert_eq!(&channels[0][..], &[0.0, 0.0][..]);
+        assert_eq!(&channels[1][..], &[0.0, 0.0][..]);
+    }
+
+    #[test]
+    fn build_adjacent_pairs_lcr_and_quad() {
+        let lcr = build_surround_adjacent_pairs(3);
+        assert_eq!(lcr[0], (0, 2));
+        assert_eq!(lcr[1], (2, 1));
+        assert_eq!(lcr[2], (usize::MAX, usize::MAX));
+        assert_eq!(lcr[3], (usize::MAX, usize::MAX));
+        assert_eq!(lfe_index_for_channel_count(3), None);
+
+        let quad = build_surround_adjacent_pairs(4);
+        assert_eq!(quad[0], (0, 1));
+        assert_eq!(quad[1], (2, 3));
+        assert_eq!(quad[2], (usize::MAX, usize::MAX));
+        assert_eq!(lfe_index_for_channel_count(4), None);
+    }
 }
 
 // ============================================================================
