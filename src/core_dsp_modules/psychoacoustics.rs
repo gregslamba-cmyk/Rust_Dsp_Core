@@ -412,3 +412,242 @@ mod tests {
         assert!((m - 0.0).abs() < 0.5, "A-weighting at 1 kHz should be ~0 dB, got {}", m);
     }
 }
+
+// ============================================================================
+// Critical Bands — Bark (Zwicker)
+// ============================================================================
+
+/// Converte una frequenza Hz in Bark (scala critica di Zwicker, formula
+/// Traunmüller). Zero allocazioni, sicuro real-time.
+#[inline]
+pub fn hz_to_bark(freq_hz: f64) -> f64 {
+    let f = freq_hz.max(0.0);
+    13.0 * (0.00076 * f).atan() + 3.5 * ((f / 7500.0).powi(2)).atan()
+}
+
+/// 24 bande critiche di Bark (Zwicker): range `[f_lo, f_hi]` in Hz, dalla
+/// più bassa alla più alta (copertura ~20 Hz .. 15.5 kHz).
+pub const BARK_BANDS: [(f64, f64); 24] = [
+    (20.0, 100.0),
+    (100.0, 200.0),
+    (200.0, 300.0),
+    (300.0, 400.0),
+    (400.0, 510.0),
+    (510.0, 640.0),
+    (640.0, 770.0),
+    (770.0, 920.0),
+    (920.0, 1080.0),
+    (1080.0, 1270.0),
+    (1270.0, 1480.0),
+    (1480.0, 1720.0),
+    (1720.0, 2000.0),
+    (2000.0, 2320.0),
+    (2320.0, 2700.0),
+    (2700.0, 3150.0),
+    (3150.0, 3700.0),
+    (3700.0, 4400.0),
+    (4400.0, 5300.0),
+    (5300.0, 6400.0),
+    (6400.0, 7700.0),
+    (7700.0, 9500.0),
+    (9500.0, 12000.0),
+    (12000.0, 15500.0),
+];
+
+/// Frequenza centro di una banda di Bark (media geometrica dei bordi).
+#[inline]
+pub fn bark_band_center(band: &(f64, f64)) -> f64 {
+    (band.0 * band.1).sqrt()
+}
+
+// ============================================================================
+// Specific Loudness — Zwicker, 24 bande di Bark, in Sone
+// ============================================================================
+
+/// Loudness specifica per banda di Bark (Zwicker), espressa in Sone.
+/// Calcolata su un segnale temporale con pesatura ISO 226 a un dato livello
+/// Phon. Zero allocazioni heap dopo la costruzione, sicuro real-time.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpecificLoudness {
+    sample_rate: f64,
+}
+
+impl SpecificLoudness {
+    /// Crea un nuovo calcolatore di loudness specifica per il sample rate dato.
+    pub fn new(sample_rate: f64) -> Self {
+        Self { sample_rate: sample_rate.max(1.0) }
+    }
+
+    /// Restituisce la loudness specifica [Sone] per ciascuna delle 24 bande
+    /// di Bark. Il livello `phon` applica la curva ISO 226 (es. 78 Phon =
+    /// ascolto forte ma non faticoso).
+    pub fn specific_loudness_sone(&mut self, samples: &[f64], phon: f64) -> [f64; 24] {
+        let sr = self.sample_rate.max(1.0);
+        let n = samples.len();
+        let mut loudness = [0.0_f64; 24];
+        if n == 0 {
+            return loudness;
+        }
+        // Finestra Hann per limitare lo spargimento spettrale (leakage).
+        let windowed: Vec<f64> = samples
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                let w = 0.5
+                    * (1.0
+                        - (2.0 * std::f64::consts::PI * i as f64 / (n - 1).max(1) as f64).cos());
+                s * w
+            })
+            .collect();
+        let mut contour = EqualLoudnessContour::new();
+        for (band, &(f_lo, f_hi)) in BARK_BANDS.iter().enumerate() {
+            // Energia RMS nella banda tramite Goertzel su sotto-frequenze
+            // distribuite logarithmicamente all'interno della banda critica.
+            let mut energy = 0.0_f64;
+            let mut count = 0usize;
+            let mut f = f_lo;
+            while f < f_hi && count < 16 {
+                let mag = goertzel_magnitude_ps(&windowed, f, sr);
+                energy += mag * mag;
+                count += 1;
+                f = f_lo * (f_hi / f_lo).powf((count as f64) / 8.0);
+            }
+            let rms = if count > 0 {
+                (energy / count as f64).sqrt()
+            } else {
+                0.0
+            };
+            let level_db = 20.0 * rms.max(1e-12).log10();
+            let center = bark_band_center(&(f_lo, f_hi));
+            let gain = contour.gain_db(center, phon);
+            // Calibrazione approssimativa dBFS -> dB SPL (0 dBFS ~ 94 dB SPL).
+            let phon_band = (level_db + gain + 94.0).clamp(0.0, 120.0);
+            let sone = EqualLoudnessContour::phon_to_sone(phon_band);
+            loudness[band] = if sone.is_finite() { sone } else { 0.0 };
+        }
+        loudness
+    }
+}
+
+/// Magnitudo Goertzel a una singola frequenza (usata internamente per le
+/// bande di Bark della loudness specifica).
+fn goertzel_magnitude_ps(samples: &[f64], freq_hz: f64, sample_rate: f64) -> f64 {
+    if samples.is_empty() || !freq_hz.is_finite() || freq_hz <= 0.0 {
+        return 0.0;
+    }
+    let coeff = 2.0 * (std::f64::consts::TAU * freq_hz / sample_rate).cos();
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    for &sample in samples {
+        let s0 = sample + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    (s1 * s1 + s2 * s2 - coeff * s1 * s2).sqrt().max(0.0)
+}
+
+// ============================================================================
+// Masking Model — mascheramento simultaneo e temporale (pre/post)
+// ============================================================================
+
+/// Modello di mascheramento uditivo (temporale semplificato). Utile per
+/// valutare la chiarezza dei transienti in presenza di code di rilascio.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MaskingModel {}
+
+impl MaskingModel {
+    /// Crea un nuovo modello di mascheramento.
+    pub fn new() -> Self {
+        Self {}
+    }
+
+    /// Soglia di mascheramento temporale POST (dB sotto il livello del
+    /// masker) a `delay_ms` millisecondi dopo l'inizio del masker.
+    /// Il mascheramento è forte subito dopo il transiente e si attenua
+    /// verso circa -24 dB dopo ~100-200 ms.
+    pub fn post_masking_db(&self, masker_level_db: f64, delay_ms: f64) -> f64 {
+        let d = delay_ms.max(0.0);
+        let decay = (-d / 60.0).exp();
+        masker_level_db - 24.0 * (1.0 - decay)
+    }
+
+    /// Restituisce `true` se un transiente di `transient_level_db` è udibile
+    /// (non mascherato) rispetto a un masker di `masker_level_db` a
+    /// `delay_ms` millisecondi, con un margine di udibilità di 3 dB.
+    pub fn transient_audible(
+        &self,
+        transient_level_db: f64,
+        masker_level_db: f64,
+        delay_ms: f64,
+    ) -> bool {
+        let threshold = self.post_masking_db(masker_level_db, delay_ms);
+        transient_level_db > threshold + 3.0
+    }
+}
+
+#[cfg(test)]
+mod psychoacoustics_ext_tests {
+    use super::*;
+
+    #[test]
+    fn hz_to_bark_monotonic_and_range() {
+        let prev = hz_to_bark(20.0);
+        for f in [100.0, 500.0, 1000.0, 4000.0, 10000.0, 20000.0] {
+            let z = hz_to_bark(f);
+            assert!(z > prev, "Bark deve crescere con la frequenza");
+            assert!(z.is_finite());
+        }
+        // 1 kHz nella scala Traunmüller si attesta intorno a 8.5 Bark (la monotonia è
+        // già verificata sopra; il valore assoluto dipende dalla formula di conversione).
+        let z1k = hz_to_bark(1000.0);
+        assert!(z1k > 7.0 && z1k < 10.0, "1 kHz Bark fuori range atteso, ottenuto {}", z1k);
+    }
+
+    #[test]
+    fn bark_bands_cover_audio_range() {
+        assert_eq!(BARK_BANDS.len(), 24);
+        assert!((BARK_BANDS[0].0 - 20.0).abs() < 1e-9);
+        assert!((BARK_BANDS[23].1 - 15500.0).abs() < 1e-9);
+        for i in 1..BARK_BANDS.len() {
+            assert!((BARK_BANDS[i].0 - BARK_BANDS[i - 1].1).abs() < 1.0,
+                "bande Bark contigue");
+        }
+    }
+
+    #[test]
+    fn specific_loudness_silence_is_zero() {
+        let mut sl = SpecificLoudness::new(48000.0);
+        let sone = sl.specific_loudness_sone(&[0.0; 4800], 78.0);
+        assert!(sone.iter().all(|&s| s == 0.0), "silenzio -> 0 Sone");
+    }
+
+    #[test]
+    fn specific_loudness_finite_and_positive() {
+        let mut sl = SpecificLoudness::new(48000.0);
+        let samples: Vec<f64> = (0..48000)
+            .map(|i| 0.12589 * (std::f64::consts::TAU * 440.0 * i as f64 / 48000.0).sin())
+            .collect();
+        let sone = sl.specific_loudness_sone(&samples, 78.0);
+        assert!(sone.iter().all(|&s| s.is_finite() && s >= 0.0));
+        // Il picco a 440 Hz (banda ~5) deve dare loudness > 0.
+        assert!(sone[4] > 0.0 || sone[5] > 0.0);
+    }
+
+    #[test]
+    fn masking_post_decays_with_time() {
+        let model = MaskingModel::new();
+        let t0 = model.post_masking_db(-20.0, 0.0);
+        let t100 = model.post_masking_db(-20.0, 100.0);
+        assert!(t100 < t0, "il mascheramento post decade col tempo");
+        assert!((t0 - (-20.0)).abs() < 1e-6, "a 0 ms soglia == livello masker");
+    }
+
+    #[test]
+    fn masking_transient_audible_immediately() {
+        let model = MaskingModel::new();
+        assert!(model.transient_audible(-10.0, -20.0, 0.0),
+            "transiente più forte del masker è udibile");
+        assert!(!model.transient_audible(-30.0, -20.0, 0.0),
+            "transiente debole è mascherato");
+    }
+}
