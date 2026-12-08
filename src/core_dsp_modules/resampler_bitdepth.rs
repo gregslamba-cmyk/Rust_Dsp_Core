@@ -274,9 +274,11 @@ impl<T: Float> HalfbandStage2x<T> {
         // y_even: guadagno 2x (zero-stuffing compensation)
         let y_even = conv + conv;
 
-        // Ramo passa-tutto: 0.5 * z^-7
+        // Ramo passa-tutto: 1.0 * z^-7 (il gain 0.5 del tap centrale è già
+        // compensato dal fattore 2x sul ramo pari; applicare qui un ulteriore
+        // 0.5 dimezzerebbe il gain complessivo dello stereo upsample/downsample).
         let pass = self.pass_delay[(self.pass_head + 1) % (HALFBAND_CENTER_DELAY + 1)];
-        let y_odd = pass * T::from(0.5).unwrap_or_else(T::zero);
+        let y_odd = pass;
 
         // Aggiorna ritardi
         self.even_delay[self.even_head] = sample;
