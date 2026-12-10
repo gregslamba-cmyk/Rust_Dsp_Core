@@ -67,3 +67,5 @@ pub use core_dsp_modules::auto_align::SubSampleAutoAlign;
 pub use core_dsp_modules::*;
 pub use core_dsp_modules::transient_designer::TransientDesigner;
 pub use core_dsp_modules::multiband_stereo_imager::MultibandStereoImager;
+
+pub use crate::core_dsp_modules::level_units;
