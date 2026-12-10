@@ -35,38 +35,16 @@ pub const SILENCE_FLOOR_DBFS: f64 = -120.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LevelScale {
-    Dbfs,
-    Dbtp,
-    Linear,
-    Vu,
-    VuSmpte20,
-    Vu16,
-    Vu14,
-    Dbu,
-    Dbm600,
-    Dbm50,
-    Dbw600,
-    Dbv,
-    Vrms,
-    VpeakSine,
-    VppSine,
-    Lufs,
-    LuEbu,
-    LuAtsc,
-    LuStreaming16,
-    LuStreaming14,
-    K20,
-    K14,
-    K12,
-    DbSplCalibrated,
+    Dbfs, Dbtp, Linear, Vu, VuSmpte20, Vu16, Vu14,
+    Dbu, Dbm600, Dbm50, Dbw600, Dbv, Vrms, VpeakSine, VppSine,
+    Lufs, LuEbu, LuAtsc, LuStreaming16, LuStreaming14,
+    K20, K14, K12, DbSplCalibrated,
 }
 
 impl LevelScale {
     #[inline]
     pub fn to_dbfs(self, value: f64) -> f64 {
-        if !value.is_finite() {
-            return SILENCE_FLOOR_DBFS;
-        }
+        if !value.is_finite() { return SILENCE_FLOOR_DBFS; }
         match self {
             Self::Dbfs | Self::Dbtp | Self::Lufs => value,
             Self::Linear => linear_to_dbfs(value),
@@ -136,82 +114,62 @@ pub fn pa_to_dbspl(pascals: f64) -> f64 {
     let p = pascals.abs();
     if !p.is_finite() || p <= 1e-12 { 0.0 } else { 20.0 * (p / SPL_REF_PA).log10() }
 }
-
 #[inline]
 pub fn dbspl_to_pa(dbspl: f64) -> f64 {
     if !dbspl.is_finite() { 0.0 } else { SPL_REF_PA * 10.0_f64.powf(dbspl * 0.05) }
 }
-
 #[inline]
 pub fn phon_to_sone(phon: f64) -> f64 {
     if !phon.is_finite() || phon <= 0.0 { 0.0 } else { 2.0_f64.powf((phon - 40.0) * 0.1) }
 }
-
 #[inline]
 pub fn sone_to_phon(sone: f64) -> f64 {
     if !sone.is_finite() || sone <= 1e-9 { 0.0 } else { 40.0 + 10.0 * sone.log2() }
 }
-
 #[inline]
 pub fn hz_to_mel(hz: f64) -> f64 {
     if !hz.is_finite() || hz <= 0.0 { 0.0 } else { 2595.0 * (1.0 + hz / 700.0).log10() }
 }
-
 #[inline]
 pub fn mel_to_hz(mel: f64) -> f64 {
     if !mel.is_finite() || mel <= 0.0 { 0.0 } else { 700.0 * (10.0_f64.powf(mel / 2595.0) - 1.0) }
 }
-
 #[inline]
 pub fn hz_to_bark(hz: f64) -> f64 {
     if !hz.is_finite() || hz <= 0.0 { 0.0 } else { ((26.81 * hz) / (1960.0 + hz)) - 0.53 }
 }
-
 #[inline]
 pub fn hz_to_erb_rate(hz: f64) -> f64 {
     if !hz.is_finite() || hz <= 0.0 { 0.0 } else { 21.4 * (0.004_37 * hz + 1.0).log10() }
 }
-
 #[inline]
 pub fn hz_to_midi(hz: f64) -> f64 {
     if !hz.is_finite() || hz <= 0.0 { 0.0 } else { 69.0 + 12.0 * (hz / 440.0).log2() }
 }
-
 #[inline]
 pub fn midi_to_hz(midi: f64) -> f64 {
     if !midi.is_finite() { 0.0 } else { 440.0 * 2.0_f64.powf((midi - 69.0) / 12.0) }
 }
-
 #[inline]
 pub fn vrms_to_dbm_load(vrms: f64, impedance_ohm: f64) -> f64 {
     let v = vrms.abs();
-    if !v.is_finite() || v <= 1e-9 || impedance_ohm <= 0.0 {
-        SILENCE_FLOOR_DBFS
-    } else {
-        10.0 * ((v * v / impedance_ohm) / 0.001).log10()
-    }
+    if !v.is_finite() || v <= 1e-9 || impedance_ohm <= 0.0 { SILENCE_FLOOR_DBFS }
+    else { 10.0 * ((v * v / impedance_ohm) / 0.001).log10() }
 }
-
 #[inline]
 pub fn dbm_to_vrms(dbm: f64, impedance_ohm: f64) -> f64 {
-    if !dbm.is_finite() || impedance_ohm <= 0.0 {
-        0.0
-    } else {
-        (0.001 * impedance_ohm * 10.0_f64.powf(dbm * 0.1)).sqrt()
-    }
+    if !dbm.is_finite() || impedance_ohm <= 0.0 { 0.0 }
+    else { (0.001 * impedance_ohm * 10.0_f64.powf(dbm * 0.1)).sqrt() }
 }
-
 #[inline]
 pub fn dbfs_to_linear(dbfs: f64) -> f64 {
     if !dbfs.is_finite() || dbfs <= SILENCE_FLOOR_DBFS { 0.0 } else { 10.0_f64.powf(dbfs * 0.05) }
 }
-
 #[inline]
 pub fn linear_to_dbfs(linear: f64) -> f64 {
     let mag = linear.abs();
     if !mag.is_finite() || mag <= 1e-6 { SILENCE_FLOOR_DBFS } else { (20.0 * mag.log10()).max(SILENCE_FLOOR_DBFS) }
 }
-
 #[inline]
 pub const fn vu_to_dbfs(vu: f64) -> f64 { vu + ZERO_VU_DBFS }
 #[inline]
@@ -224,18 +182,15 @@ pub const fn dbfs_to_dbu(dbfs: f64) -> f64 { dbfs + ZERO_DBFS_DBU }
 pub const fn dbv_to_dbu(dbv: f64) -> f64 { dbv + DBV_TO_DBU_OFFSET }
 #[inline]
 pub const fn dbu_to_dbv(dbu: f64) -> f64 { dbu - DBV_TO_DBU_OFFSET }
-
 #[inline]
 pub fn dbu_to_vrms(dbu: f64) -> f64 {
     if !dbu.is_finite() { 0.0 } else { ZERO_DBU_VRMS * 10.0_f64.powf(dbu * 0.05) }
 }
-
 #[inline]
 pub fn vrms_to_dbu(vrms: f64) -> f64 {
     let v = vrms.abs();
     if !v.is_finite() || v <= 1e-9 { SILENCE_FLOOR_DBFS } else { 20.0 * (v / ZERO_DBU_VRMS).log10() }
 }
-
 #[inline]
 pub const fn sine_rms_to_peak_dbfs(rms_dbfs: f64) -> f64 { rms_dbfs + CREST_FACTOR_SINE_DB }
 #[inline]
@@ -246,7 +201,6 @@ pub const fn program_rms_to_peak_dbfs(rms_dbfs: f64) -> f64 { rms_dbfs + CREST_F
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn all_studio_consumer_broadcast_and_acoustic_standards() {
         assert!((LevelScale::convert(4.0, LevelScale::Dbu, LevelScale::Dbfs) - (-18.0)).abs() < 1e-12);
@@ -258,8 +212,8 @@ mod tests {
         assert!((LevelScale::convert(0.0, LevelScale::Vu14, LevelScale::Dbfs) - (-14.0)).abs() < 1e-12);
         assert!((LevelScale::convert(0.0, LevelScale::LuEbu, LevelScale::Lufs) - (-23.0)).abs() < 1e-12);
         assert!((LevelScale::convert(0.0, LevelScale::LuAtsc, LevelScale::Lufs) - (-24.0)).abs() < 1e-12);
-assert!((LevelScale::convert(0.0, LevelScale::LuStreaming16, LevelScale::Lufs) - (-16.0)).abs() < 1e-12);
-assert!((LevelScale::convert(0.0, LevelScale::LuStreaming14, LevelScale::Lufs) - (-14.0)).abs() < 1e-12);
+        assert!((LevelScale::convert(0.0, LevelScale::LuStreaming16, LevelScale::Lufs) - (-16.0)).abs() < 1e-12);
+        assert!((LevelScale::convert(0.0, LevelScale::LuStreaming14, LevelScale::Lufs) - (-14.0)).abs() < 1e-12);
 assert!((hz_to_midi(440.0) - 69.0).abs() < 1e-12);
 assert!((midi_to_hz(69.0) - 440.0).abs() < 1e-12);
 }
