@@ -9,30 +9,24 @@ pub const ZERO_VU_DBFS_SMPTE20: f64 = -20.0;
 pub const ZERO_VU_DBFS_16: f64 = -16.0;
 pub const ZERO_VU_DBFS_14: f64 = -14.0;
 pub const ZERO_VU_DBFS: f64 = ZERO_VU_DBFS_EBU;
-
 pub const ZERO_VU_DBU: f64 = 4.0;
 pub const ZERO_DBFS_DBU: f64 = 22.0;
 pub const ZERO_DBU_VRMS: f64 = 0.774_596_669_241_483_4;
 pub const DBV_TO_DBU_OFFSET: f64 = 2.218_487_496_163_563_7;
-
 pub const CONSUMER_MINUS_10_DBV: f64 = -10.0;
 pub const CONSUMER_MINUS_10_DBU: f64 = -10.0;
-
 pub const EBU_R128_TARGET_LUFS: f64 = -23.0;
 pub const ATSC_A85_TARGET_LUFS: f64 = -24.0;
 pub const ARIB_TRB32_TARGET_LKFS: f64 = -24.0;
 pub const STREAMING_AES_TARGET_LUFS: f64 = -16.0;
 pub const STREAMING_POP_TARGET_LUFS: f64 = -14.0;
-
 pub const K20_REFERENCE_DBFS: f64 = -20.0;
 pub const K14_REFERENCE_DBFS: f64 = -14.0;
 pub const K12_REFERENCE_DBFS: f64 = -12.0;
 pub const STUDIO_MONITOR_REF_DBSPL: f64 = 85.0;
 pub const SPL_REF_PA: f64 = 20e-6;
-
 pub const CREST_FACTOR_SINE_DB: f64 = 3.010_299_956_639_812;
 pub const CREST_FACTOR_PROGRAM_DB: f64 = 13.5;
-
 pub const FET_1176_NOMINAL_THRESHOLD_DBFS: f64 = -4.0;
 pub const OPTO_LA2A_NOMINAL_THRESHOLD_DBFS: f64 = -8.0;
 pub const BUS_COMP_NOMINAL_THRESHOLD_DBFS: f64 = -6.0;
@@ -44,47 +38,26 @@ pub enum LevelScale {
     Dbfs,
     Dbtp,
     Linear,
-    /// `0 VU = +4 dBu = -18 dBFS` (EBU R68 / standard suite).
     Vu,
-    /// `0 VU = +4 dBu = -20 dBFS` (SMPTE RP155 Nord America).
     VuSmpte20,
-    /// `0 VU = +4 dBu = -16 dBFS` (Taratura hot studio).
     Vu16,
-    /// `0 VU = +4 dBu = -14 dBFS` (Taratura rock/pop).
     Vu14,
-    /// Livello assoluto riferito a `0.7746 Vrms` (include `+4 dBu` pro e `-10 dBu` semipro).
     Dbu,
-    /// Potenza riferita a `1 mW` su `600 Ohm` (identica a `dBu`).
     Dbm600,
-    /// Potenza riferita a `1 mW` su `50 Ohm` (RF/strumentazione: `0 dBm = 0.2236 Vrms`).
     Dbm50,
-    /// Potenza riferita a `1 Watt` (`0 dBW = +30 dBm`).
     Dbw600,
-    /// Livello riferito a `1.0 Vrms` (include `-10 dBV` consumer = `0.3162 Vrms` = `-29.78 dBFS`).
     Dbv,
-    /// Tensione efficace in Volt RMS.
     Vrms,
-    /// Tensione di picco in Volt per sinusoide (`sqrt(2) * Vrms`).
     VpeakSine,
-    /// Tensione picco-picco in Volt per sinusoide (`2 * sqrt(2) * Vrms`).
     VppSine,
-    /// Loudness ITU-R BS.1770-4 (`LUFS` / `LKFS`).
     Lufs,
-    /// Loudness relativa al target EBU R128 (`0 LU = -23.0 LUFS`).
     LuEbu,
-    /// Loudness relativa al target ATSC A/85 & ARIB TR-B32 (`0 LU = -24.0 LUFS`).
     LuAtsc,
-    /// Loudness relativa al target streaming AES (`0 LU = -16.0 LUFS`).
     LuStreaming16,
-    /// Loudness relativa al target streaming pop (`0 LU = -14.0 LUFS`).
     LuStreaming14,
-    /// Scala Bob Katz `K-20` (`0 K-20 = -20.0 dBFS`).
     K20,
-    /// Scala Bob Katz `K-14` (`0 K-14 = -14.0 dBFS`).
     K14,
-    /// Scala Bob Katz `K-12` (`0 K-12 = -12.0 dBFS`).
     K12,
-    /// Pressione sonora calibrata in regia (`0 VU = 85.0 dBSPL`).
     DbSplCalibrated,
 }
 
@@ -269,26 +242,24 @@ pub const fn sine_rms_to_peak_dbfs(rms_dbfs: f64) -> f64 { rms_dbfs + CREST_FACT
 pub const fn sine_peak_to_rms_dbfs(peak_dbfs: f64) -> f64 { peak_dbfs - CREST_FACTOR_SINE_DB }
 #[inline]
 pub const fn program_rms_to_peak_dbfs(rms_dbfs: f64) -> f64 { rms_dbfs + CREST_FACTOR_PROGRAM_DB }
+
 #[cfg(test)]
 mod tests {
-use super::*;
-#[test]
-fn all_studio_consumer_broadcast_and_acoustic_standards() {
-// +4 dBu Pro vs -10 dBV Consumer vs -10 dBu Semipro
-assert!((LevelScale::convert(4.0, LevelScale::Dbu, LevelScale::Dbfs) - (-18.0)).abs() < 1e-12);
-assert!((LevelScale::convert(-10.0, LevelScale::Dbv, LevelScale::Dbu) - (-7.781_512_503_836_436)).abs() < 1e-12);
-assert!((LevelScale::convert(-10.0, LevelScale::Dbv, LevelScale::Dbfs) - (-29.781_512_503_836_436)).abs() < 1e-12);
-assert!((LevelScale::convert(-10.0, LevelScale::Dbu, LevelScale::Dbfs) - (-32.0)).abs() < 1e-12);
-assert!((LevelScale::convert(-10.0, LevelScale::Dbu, LevelScale::Vrms) - 0.244_948_974_278_317_8).abs() < 1e-12);
-// VU Calibrations (-14 / -16 / -18 / -20)
-assert!((LevelScale::convert(0.0, LevelScale::VuSmpte20, LevelScale::Dbfs) - (-20.0)).abs() < 1e-12);
-assert!((LevelScale::convert(0.0, LevelScale::Vu14, LevelScale::Dbfs) - (-14.0)).abs() < 1e-12);
-// Broadcast / Streaming LUFS & LU
-assert!((LevelScale::convert(0.0, LevelScale::LuEbu, LevelScale::Lufs) - (-23.0)).abs() < 1e-12);
-assert!((LevelScale::convert(0.0, LevelScale::LuAtsc, LevelScale::Lufs) - (-24.0)).abs() < 1e-12);
+    use super::*;
+
+    #[test]
+    fn all_studio_consumer_broadcast_and_acoustic_standards() {
+        assert!((LevelScale::convert(4.0, LevelScale::Dbu, LevelScale::Dbfs) - (-18.0)).abs() < 1e-12);
+        assert!((LevelScale::convert(-10.0, LevelScale::Dbv, LevelScale::Dbu) - (-7.781_512_503_836_436)).abs() < 1e-12);
+        assert!((LevelScale::convert(-10.0, LevelScale::Dbv, LevelScale::Dbfs) - (-29.781_512_503_836_436)).abs() < 1e-12);
+        assert!((LevelScale::convert(-10.0, LevelScale::Dbu, LevelScale::Dbfs) - (-32.0)).abs() < 1e-12);
+        assert!((LevelScale::convert(-10.0, LevelScale::Dbu, LevelScale::Vrms) - 0.244_948_974_278_317_8).abs() < 1e-12);
+        assert!((LevelScale::convert(0.0, LevelScale::VuSmpte20, LevelScale::Dbfs) - (-20.0)).abs() < 1e-12);
+        assert!((LevelScale::convert(0.0, LevelScale::Vu14, LevelScale::Dbfs) - (-14.0)).abs() < 1e-12);
+        assert!((LevelScale::convert(0.0, LevelScale::LuEbu, LevelScale::Lufs) - (-23.0)).abs() < 1e-12);
+        assert!((LevelScale::convert(0.0, LevelScale::LuAtsc, LevelScale::Lufs) - (-24.0)).abs() < 1e-12);
 assert!((LevelScale::convert(0.0, LevelScale::LuStreaming16, LevelScale::Lufs) - (-16.0)).abs() < 1e-12);
 assert!((LevelScale::convert(0.0, LevelScale::LuStreaming14, LevelScale::Lufs) - (-14.0)).abs() < 1e-12);
-// MIDI <-> Hz
 assert!((hz_to_midi(440.0) - 69.0).abs() < 1e-12);
 assert!((midi_to_hz(69.0) - 440.0).abs() < 1e-12);
 }
